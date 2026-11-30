@@ -774,6 +774,51 @@ handle_backup_restore() {
     fi
 }
 
+# ----- Resilient config fetch (DNS/transient network must not abort startup) -----
+# Downloads URL into dest via a temp file. Retries, then keeps a usable existing
+# dest on failure. Returns 0 when dest is non-empty afterwards, 1 otherwise.
+fetch_config_file() {
+    local url="$1"
+    local dest="$2"
+    local label="${3:-$(basename "${dest}")}"
+    local required="${4:-true}"
+    local attempts="${5:-3}"
+    local tmp="${dest}.tmp.$$"
+    local i rc=1
+
+    mkdir -p "$(dirname "${dest}")"
+    for i in $(seq 1 "${attempts}"); do
+        if curl -fsSL --connect-timeout 10 --max-time 60 -o "${tmp}" "${url}" \
+            && [ -s "${tmp}" ]; then
+            mv -f "${tmp}" "${dest}"
+            return 0
+        fi
+        rc=$?
+        rm -f "${tmp}"
+        warn "Download ${label} failed (attempt ${i}/${attempts}, curl/rc=${rc})"
+        sleep $((i * 2))
+    done
+
+    if [ -s "${dest}" ]; then
+        warn "Keeping existing ${label} after download failure"
+        return 0
+    fi
+    if [ "${required}" = "true" ]; then
+        err "Failed to download ${label} and no existing file at ${dest}"
+        return 1
+    fi
+    warn "Could not download ${label} (optional; continuing)"
+    return 0
+}
+
+# True when topology looks like a Leios/Dijkstra book topology (not guild mainnet seed).
+is_pre_env_topology() {
+    local f="$1"
+    [ -s "${f}" ] || return 1
+    jq -e '(.peerSnapshotFile | type == "string") or ((.bootstrapPeers | type == "array") and (.bootstrapPeers | length > 0))' \
+        "${f}" >/dev/null 2>&1
+}
+
 # ----- Network configuration -----
 setup_network_configs() {
     log "Setting up network configs for: ${NETWORK}"
@@ -814,7 +859,7 @@ setup_network_configs() {
                 # HostPath / image hybrid overrides are often leftover 11.0 legacy
                 # configs. 11.1+ aborts without official TraceOptions.
                 log "Skipping hybrid config override on node ${node_ver_cfg} (official ${NETWORK} TraceOptions required)"
-                curl -sS -o "${CONFIG_DIR}/config.json" "${BASE_URL}/config.json"
+                fetch_config_file "${BASE_URL}/config.json" "${CONFIG_DIR}/config.json" "config.json"
                 ;;
             *)
                 log "Using hybrid config override for ${NETWORK}"
@@ -833,13 +878,13 @@ setup_network_configs() {
         if [ -n "${existing_magic}" ] && [ "${existing_magic}" != "${expect_magic}" ]; then
             warn "Network mismatch! config.json has ${existing_magic} but NETWORK=${NETWORK} expects ${expect_magic}"
             log "Re-downloading correct ${NETWORK} config.json..."
-            curl -sS -o "${CONFIG_DIR}/config.json" "${BASE_URL}/config.json"
+            fetch_config_file "${BASE_URL}/config.json" "${CONFIG_DIR}/config.json" "config.json"
         else
             log "Using existing config.json (preserving local modifications)"
         fi
     else
         log "Downloading ${NETWORK} config.json..."
-        curl -sS -o "${CONFIG_DIR}/config.json" "${BASE_URL}/config.json"
+        fetch_config_file "${BASE_URL}/config.json" "${CONFIG_DIR}/config.json" "config.json"
     fi
 
     # Topology file precedence: CLI override > hybrid-configs > existing > download
@@ -856,13 +901,21 @@ setup_network_configs() {
         log "Using hybrid topology override for ${NETWORK}"
         cp "${HYBRID_CONFIG_DIR}/${NETWORK}/topology.json" "${CONFIG_DIR}/topology.json"
     elif [ "${NETWORK}" = "leios" ] || [ "${NETWORK}" = "dijkstra" ]; then
-        # Guild-deploy seeds a Cardano mainnet topology. These networks must
-        # bootstrap from their own book peer, and the topology names a peer snapshot.
-        log "Downloading ${NETWORK} topology.json (force refresh over guild default)..."
-        curl -sS -o "${CONFIG_DIR}/topology.json" "${BASE_URL}/topology.json"
+        # Guild-deploy seeds a Cardano mainnet topology. Prefer a fresh book
+        # topology, but never abort startup on DNS blips when a usable pre-env
+        # topology (peerSnapshotFile / bootstrapPeers) is already on disk.
+        log "Refreshing ${NETWORK} topology.json from book (keep existing on failure)..."
+        if ! fetch_config_file "${BASE_URL}/topology.json" "${CONFIG_DIR}/topology.json" "topology.json"; then
+            err "No usable ${NETWORK} topology.json after download failure"
+            exit 1
+        fi
+        if ! is_pre_env_topology "${CONFIG_DIR}/topology.json"; then
+            err "${CONFIG_DIR}/topology.json does not look like a ${NETWORK} topology (missing peerSnapshotFile/bootstrapPeers)"
+            exit 1
+        fi
     elif [ ! -f "${CONFIG_DIR}/topology.json" ]; then
         log "Downloading ${NETWORK} topology.json..."
-        curl -sS -o "${CONFIG_DIR}/topology.json" "${BASE_URL}/topology.json"
+        fetch_config_file "${BASE_URL}/topology.json" "${CONFIG_DIR}/topology.json" "topology.json"
     fi
 
     # Download genesis files for the requested network (always refresh to ensure correct network)
@@ -873,8 +926,7 @@ setup_network_configs() {
     fi
     for genesis in ${genesis_files}; do
         log "Downloading ${genesis} for ${NETWORK}..."
-        curl -sS -o "${CONFIG_DIR}/${genesis}" "${BASE_URL}/${genesis}" 2>/dev/null || \
-            warn "Could not download ${genesis} (may not exist for this network)"
+        fetch_config_file "${BASE_URL}/${genesis}" "${CONFIG_DIR}/${genesis}" "${genesis}" false
     done
 
     # APEX networks also use a genesis.json (byron-genesis alias used by some tools)
@@ -890,8 +942,7 @@ setup_network_configs() {
         local ckpt_file
         ckpt_file=$(jq -r '.CheckpointsFile' "${CONFIG_DIR}/config.json")
         log "Downloading ${ckpt_file} for ${NETWORK}..."
-        curl -sS -o "${CONFIG_DIR}/${ckpt_file}" "${BASE_URL}/${ckpt_file}" 2>/dev/null || \
-            warn "Could not download ${ckpt_file} (may not exist for this network)"
+        fetch_config_file "${BASE_URL}/${ckpt_file}" "${CONFIG_DIR}/${ckpt_file}" "${ckpt_file}" false
     fi
 
     # Leios (Musashi Dojo): topology.json references a peer snapshot file.
@@ -902,8 +953,7 @@ setup_network_configs() {
         snap_file=$(jq -r '.peerSnapshotFile // "peer-snapshot.json"' "${CONFIG_DIR}/topology.json" 2>/dev/null)
         if [ -n "${snap_file}" ] && [ "${snap_file}" != "null" ]; then
             log "Downloading ${snap_file} for ${NETWORK}..."
-            curl -sS -o "${CONFIG_DIR}/${snap_file}" "${BASE_URL}/${snap_file}" 2>/dev/null || \
-                warn "Could not download ${snap_file} (may not exist for this network)"
+            fetch_config_file "${BASE_URL}/${snap_file}" "${CONFIG_DIR}/${snap_file}" "${snap_file}" false
         fi
     fi
 
