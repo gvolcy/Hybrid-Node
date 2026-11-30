@@ -51,7 +51,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$NS" ] && [ -n "$DEPLOY" ] && [ -n "$POOL_ID" ] || usage
+if [ -z "$NS" ] || [ -z "$DEPLOY" ] || [ -z "$POOL_ID" ]; then
+  usage
+fi
 
 case "$NETWORK" in
   mainnet) MAGIC="" ;;
@@ -102,31 +104,32 @@ parse() {
       ] | @tsv
     '
   else
-    python3 - "$POOL_ID" <<'PY' <<<"$RAW"
-import json,sys
-pid=sys.argv[1]
-data=json.load(sys.stdin)
-v=next(iter(data.values()))
-pp=v.get("poolParams") or {}
-fp=v.get("futurePoolParams")
+    POOL_JSON="$RAW" python3 - <<'PY'
+import json, os
+data = json.loads(os.environ["POOL_JSON"])
+v = next(iter(data.values()))
+pp = v.get("poolParams") or {}
+fp = v.get("futurePoolParams")
+
 def relays(block):
-    out=[]
+    out = []
     for r in (block or {}).get("spsRelays") or []:
-        h=r.get("single host name") or {}
+        h = r.get("single host name") or {}
         if h.get("dnsName"):
             out.append(f"{h['dnsName']}:{h.get('port')}")
     return ",".join(out)
-meta=(pp.get("spsMetadata") or {})
-ch=meta.get("hash") or "none"
-cu=meta.get("url") or ""
+
+meta = (pp.get("spsMetadata") or {})
+ch = meta.get("hash") or "none"
+cu = meta.get("url") or ""
 if fp:
-    fm=(fp.get("spsMetadata") or {})
-    fh=fm.get("hash") or "none"
-    fu=fm.get("url") or ""
-    fr=relays(fp)
+    fm = (fp.get("spsMetadata") or {})
+    fh = fm.get("hash") or "none"
+    fu = fm.get("url") or ""
+    fr = relays(fp)
 else:
-    fh,fu,fr="none","",""
-print("\t".join([ch,cu,fh,fu,relays(pp),fr]))
+    fh, fu, fr = "none", "", ""
+print("\t".join([ch, cu, fh, fu, relays(pp), fr]))
 PY
   fi
 }
@@ -159,9 +162,6 @@ PREV=""
 if [ -n "$STATE_FILE" ] && [ -f "$STATE_FILE" ]; then
   PREV=$(grep -F "$STATE_KEY|" "$STATE_FILE" 2>/dev/null | tail -1 | cut -d'|' -f2- || true)
 fi
-
-# Build a compact fingerprint of ledger view
-FP="cur=${CUR_HASH};fut=${FUT_HASH}"
 
 if [ "$FUT_HASH" != "none" ] && [ -n "$FUT_HASH" ]; then
   echo "STATUS=pending_activation"
