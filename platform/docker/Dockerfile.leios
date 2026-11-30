@@ -13,12 +13,12 @@
 # ============================================================================
 
 # ----- Build Arguments -----
-# Leios is a PROTOTYPE: NODE_BUILD_REF is a cardano-node commit on the
-# "leios-prototype" branch (versions.env pins the prototype-2026w27 commit).
-# The node reports "11.1.0-leios-prototype".
+# Leios weekly pin: NODE_BUILD_REF is the cardano-node git rev from the
+# official ouroboros-leios x86_64-linux tarball (chains/leios/versions.env).
+# rc-2026w48+ builds from leios-main-compat / main review stack; reports "11.2.3".
 ARG NODE_REPO=https://github.com/IntersectMBO/cardano-node.git
-ARG NODE_BUILD_REF=leios-prototype
-ARG CLI_VERSION=leios-prototype
+ARG NODE_BUILD_REF=55ee13ee347e7444de4ccc01356dc8dc78c09d8b
+ARG CLI_VERSION=11.7.0.0
 ARG GHC_VERSION=9.6.7
 ARG CABAL_VERSION=3.12.1.0
 ARG HASKELL_IMAGE_TAG=9.6.7-3.12.1.0-3
