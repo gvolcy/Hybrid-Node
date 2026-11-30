@@ -1,0 +1,150 @@
+# relay-offline-watcher.yaml — OBSERVE-ONLY TCP checks for public relays.
+#
+# Never restarts pods. Never writes node config / DB / topology.
+# Discord on DOWN + RECOVERY transitions only.
+#
+# Apply on main1 (cardano-volcy namespace):
+#   ssh main1 'sudo k3s kubectl apply -f -' < chains/cardano/k3s/relay-offline-watcher.yaml
+#
+# Optional Discord (node-alert channel):
+#   kubectl -n cardano-volcy create secret generic relay-offline-discord \
+#     --from-literal=webhook='https://discord.com/api/webhooks/...'
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-offline-watcher
+  namespace: cardano-volcy
+  labels:
+    component: relay-offline-watcher
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-offline-watcher
+  namespace: cardano-volcy
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-offline-watcher
+  namespace: cardano-volcy
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-offline-watcher
+subjects:
+  - kind: ServiceAccount
+    name: relay-offline-watcher
+    namespace: cardano-volcy
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: relay-offline-watch
+  namespace: cardano-volcy
+  labels:
+    component: relay-offline-watcher
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 120
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            component: relay-offline-watcher
+        spec:
+          serviceAccountName: relay-offline-watcher
+          restartPolicy: Never
+          containers:
+            - name: watch
+              image: bitnami/kubectl:latest
+              env:
+                - name: CONNECT_TIMEOUT
+                  value: "3"
+                - name: NS
+                  value: cardano-volcy
+                - name: STATE_CM
+                  value: relay-offline-watcher-state
+                # host:port:label — public DNS from on-chain / pool meta
+                - name: RELAYS
+                  value: >-
+                    relaynode1.volcyada.com:3002:mainnet1
+                    relaynode2.volcyada.com:3003:mainnet2
+                    relaynode3.volcyada.com:3007:mainnet3
+                    preview1.volcyada.com:6004:preview1
+                    preview2.volcyada.com:6005:preview2
+                    preview3.volcyada.com:3001:preview3
+                    preprod1.volcyada.com:6003:preprod1
+                    preprod2.volcyada.com:6007:preprod2
+                    preprod3.volcyada.com:4001:preprod3
+                - name: DISCORD_WEBHOOK
+                  valueFrom:
+                    secretKeyRef:
+                      name: relay-offline-discord
+                      key: webhook
+                      optional: true
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -uo pipefail
+                  notify() {
+                    local msg="$1"; echo "$msg"
+                    [ -z "${DISCORD_WEBHOOK:-}" ] && return 0
+                    local esc
+                    esc=$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+                    curl -sf -H 'Content-Type: application/json' -d "{\"content\":\"${esc}\"}" "$DISCORD_WEBHOOK" >/dev/null \
+                      && echo Discord_ok || echo Discord_warn
+                  }
+                  probe() {
+                    local host="$1" port="$2"
+                    timeout "${CONNECT_TIMEOUT}" bash -c "echo >/dev/tcp/${host}/${port}" 2>/dev/null
+                  }
+                  DOWN_LIST=()
+                  UP_N=0
+                  echo "=== relay offline watch (observe-only) ==="
+                  for spec in $RELAYS; do
+                    host=${spec%%:*}
+                    rest=${spec#*:}
+                    port=${rest%%:*}
+                    label=${rest#"$port"}
+                    label=${label#:}
+                    label=${label:-"$host:$port"}
+                    if probe "$host" "$port"; then
+                      echo "UP   $label ($host:$port)"
+                      UP_N=$((UP_N+1))
+                    else
+                      echo "DOWN $label ($host:$port)"
+                      DOWN_LIST+=("$label")
+                    fi
+                  done
+                  echo "summary up=${UP_N} down=${#DOWN_LIST[@]}"
+                  DOWN_KEY=$(printf '%s\n' "${DOWN_LIST[@]:-}" | sort | paste -sd, -)
+                  PREV=$(kubectl -n "$NS" get configmap "$STATE_CM" -o jsonpath='{.data.status}' 2>/dev/null || true)
+                  if [ "${#DOWN_LIST[@]}" -gt 0 ]; then
+                    NEW="down:${DOWN_KEY}"
+                    if [ "$PREV" != "$NEW" ]; then
+                      notify "🔴 Relay offline: $(IFS=,; echo "${DOWN_LIST[*]}") — TCP probe failed (observe-only)."
+                    else
+                      echo "STATUS=still_down (no duplicate Discord)"
+                    fi
+                  elif [ -n "$PREV" ] && [[ "$PREV" == down:* ]]; then
+                    NEW="up"
+                    notify "✅ Relays recovered — all ${UP_N} targets reachable."
+                  else
+                    NEW="up"
+                    echo "STATUS=all_up"
+                  fi
+                  kubectl -n "$NS" create configmap "$STATE_CM" --from-literal=status="$NEW" \
+                    --dry-run=client -o yaml | kubectl -n "$NS" apply -f - >/dev/null
+                  exit 0

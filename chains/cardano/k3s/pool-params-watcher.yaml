@@ -1,0 +1,548 @@
+# pool-params-watcher.yaml — OBSERVE-ONLY CronJobs
+#
+# Watches stake-pool futurePoolParams → poolParams. Never restarts pods.
+# Never writes node config / DB / topology.
+#
+# Optional Discord:
+#   kubectl -n <ns> create secret generic pool-params-discord \
+#     --from-literal=webhook='https://discord.com/api/webhooks/...'
+#
+# Apply on the host that runs that namespace:
+#   main1:  cardano-silem / cardano-volcy
+#   main2:  preview-bp / preprod-bp (silem + volcy)
+# See docs/operations/observe-only-watchers.md
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cardano-silem-pool-params-watch
+  namespace: cardano-silem
+  labels:
+    app: cardano-silem
+    component: pool-params-watcher
+spec:
+  schedule: "17 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 180
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            component: pool-params-watcher
+        spec:
+          serviceAccountName: cardano-silem-selfheal
+          restartPolicy: Never
+          containers:
+            - name: watch
+              image: bitnami/kubectl:latest
+              env:
+                - name: NS
+                  value: cardano-silem
+                - name: DEPLOY
+                  value: cardano-silem
+                - name: POOL_ID
+                  value: pool1yze2j2m286u2evnsphkaz3uyx805wxrg9qqn9ftns43kypl45kq
+                - name: NETWORK
+                  value: mainnet
+                - name: NET_FLAG
+                  value: "--mainnet"
+                - name: EXPECTED_META_HASH
+                  value: eb554fab445cb0c7ce65ee6122eb40f68c258e50893f39dac4c4e8a28ef67074
+                - name: DISCORD_WEBHOOK
+                  valueFrom:
+                    secretKeyRef:
+                      name: pool-params-discord
+                      key: webhook
+                      optional: true
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -uo pipefail
+                  POD=$(kubectl get pods -n "$NS" -l "app=${DEPLOY}" -o jsonpath='{.items[0].metadata.name}')
+                  if [ -z "$POD" ]; then echo "ERROR: no pod"; exit 2; fi
+                  # Parse entirely inside BP pod (has cardano-cli + jq). Read-only.
+                  EVAL=$(kubectl exec -n "$NS" "$POD" -- sh -lc "
+                    cardano-cli conway query pool-state --stake-pool-id ${POOL_ID} ${NET_FLAG} 2>/dev/null | jq -r '
+                      (to_entries[0].value) as \$v |
+                      (\$v.poolParams.spsMetadata.hash // \"none\") as \$ch |
+                      (\$v.futurePoolParams.spsMetadata.hash // \"none\") as \$fh |
+                      ([(\$v.poolParams.spsRelays // [])[] | .[\"single host name\"] | \"\\(.dnsName):\\(.port)\"] | join(\",\")) as \$cr |
+                      (if \$v.futurePoolParams == null then \"\" else
+                        ([(\$v.futurePoolParams.spsRelays // [])[] | .[\"single host name\"] | \"\\(.dnsName):\\(.port)\"] | join(\",\"))
+                       end) as \$fr |
+                      [\$ch, \$fh, \$cr, \$fr] | @tsv
+                    '
+                  ") || { echo "ERROR: query failed"; exit 2; }
+                  IFS=$'\t' read -r CUR_HASH FUT_HASH CUR_RELAYS FUT_RELAYS <<<"$EVAL"
+                  echo "=== ${NETWORK}/${DEPLOY} observe-only ==="
+                  echo "current hash=${CUR_HASH} relays=${CUR_RELAYS}"
+                  echo "future  hash=${FUT_HASH} relays=${FUT_RELAYS}"
+                  notify() {
+                    local msg="$1"; echo "$msg"
+                    [ -z "${DISCORD_WEBHOOK:-}" ] && return 0
+                    local esc
+                    esc=$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+                    curl -sf -H 'Content-Type: application/json' -d "{\"content\":\"${esc}\"}" "$DISCORD_WEBHOOK" >/dev/null \
+                      && echo Discord_ok || echo Discord_warn
+                  }
+                  PREV=$(kubectl -n "$NS" get configmap pool-params-watcher-state -o jsonpath="{.data.${DEPLOY}}" 2>/dev/null || true)
+                  if [ "$FUT_HASH" != "none" ] && [ -n "$FUT_HASH" ]; then
+                    echo STATUS=pending
+                    NEW="pending:${FUT_HASH}"
+                    [ "$PREV" != "$NEW" ] && notify "⏳ Pool params pending (${NETWORK}/${DEPLOY}) future \`${FUT_HASH:0:12}…\` relays: ${FUT_RELAYS} — activates next epoch (observe-only)."
+                  elif [ -n "${EXPECTED_META_HASH:-}" ] && [ "$CUR_HASH" = "$EXPECTED_META_HASH" ]; then
+                    echo STATUS=active_expected
+                    NEW="active:${CUR_HASH}"
+                    [ "$PREV" != "$NEW" ] && notify "✅ Pool params active (${NETWORK}/${DEPLOY}) meta \`${CUR_HASH:0:12}…\` relays: ${CUR_RELAYS}"
+                  elif [[ "${PREV:-}" == pending:* ]]; then
+                    echo STATUS=activated
+                    NEW="active:${CUR_HASH}"
+                    notify "✅ Pool params activated (${NETWORK}/${DEPLOY}) current \`${CUR_HASH:0:12}…\` relays: ${CUR_RELAYS}"
+                  else
+                    echo STATUS=idle
+                    NEW="idle:${CUR_HASH}"
+                  fi
+                  kubectl -n "$NS" create configmap pool-params-watcher-state --from-literal="${DEPLOY}=${NEW}" \
+                    --dry-run=client -o yaml 2>/dev/null | kubectl -n "$NS" apply -f - >/dev/null 2>&1 \
+                    || echo "WARN: state ConfigMap not writable (RBAC); continuing"
+                  exit 0
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: preview-silem-pool-params-watch
+  namespace: preview-bp
+  labels:
+    app: preview-silem
+    component: pool-params-watcher
+spec:
+  schedule: "17 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 180
+      backoffLimit: 0
+      template:
+        spec:
+          serviceAccountName: preview-silem-selfheal
+          restartPolicy: Never
+          containers:
+            - name: watch
+              image: bitnami/kubectl:latest
+              env:
+                - name: NS
+                  value: preview-bp
+                - name: DEPLOY
+                  value: preview-silem
+                - name: POOL_ID
+                  value: pool1elvqd6ze0lkyc7n0wy6gwza6z87adkwat298mglcawdwg96u6w9
+                - name: NETWORK
+                  value: preview
+                - name: NET_FLAG
+                  value: "--testnet-magic 2"
+                - name: EXPECTED_META_HASH
+                  value: fa399bcb226b06c0e33f09d321600b20366b67de321e339b494038f0e9852d28
+                - name: DISCORD_WEBHOOK
+                  valueFrom:
+                    secretKeyRef:
+                      name: pool-params-discord
+                      key: webhook
+                      optional: true
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -uo pipefail
+                  POD=$(kubectl get pods -n "$NS" -l "app=${DEPLOY}" -o jsonpath='{.items[0].metadata.name}')
+                  [ -n "$POD" ] || { echo "ERROR: no pod"; exit 2; }
+                  EVAL=$(kubectl exec -n "$NS" "$POD" -- sh -lc "
+                    cardano-cli conway query pool-state --stake-pool-id ${POOL_ID} ${NET_FLAG} 2>/dev/null | jq -r '
+                      (to_entries[0].value) as \$v |
+                      (\$v.poolParams.spsMetadata.hash // \"none\") as \$ch |
+                      (\$v.futurePoolParams.spsMetadata.hash // \"none\") as \$fh |
+                      ([(\$v.poolParams.spsRelays // [])[] | .[\"single host name\"] | \"\\(.dnsName):\\(.port)\"] | join(\",\")) as \$cr |
+                      (if \$v.futurePoolParams == null then \"\" else
+                        ([(\$v.futurePoolParams.spsRelays // [])[] | .[\"single host name\"] | \"\\(.dnsName):\\(.port)\"] | join(\",\"))
+                       end) as \$fr |
+                      [\$ch, \$fh, \$cr, \$fr] | @tsv
+                    '
+                  ") || { echo "ERROR: query failed"; exit 2; }
+                  IFS=$'\t' read -r CUR_HASH FUT_HASH CUR_RELAYS FUT_RELAYS <<<"$EVAL"
+                  echo "=== ${NETWORK}/${DEPLOY} cur=${CUR_HASH} fut=${FUT_HASH} ==="
+                  notify() {
+                    local msg="$1"; echo "$msg"
+                    [ -z "${DISCORD_WEBHOOK:-}" ] && return 0
+                    local esc; esc=$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+                    curl -sf -H 'Content-Type: application/json' -d "{\"content\":\"${esc}\"}" "$DISCORD_WEBHOOK" >/dev/null || true
+                  }
+                  PREV=$(kubectl -n "$NS" get configmap pool-params-watcher-state -o jsonpath="{.data.${DEPLOY}}" 2>/dev/null || true)
+                  if [ "$FUT_HASH" != "none" ] && [ -n "$FUT_HASH" ]; then
+                    NEW="pending:${FUT_HASH}"
+                    [ "$PREV" != "$NEW" ] && notify "⏳ Pool params pending (${NETWORK}/${DEPLOY}) future \`${FUT_HASH:0:12}…\` relays: ${FUT_RELAYS}"
+                  elif [ -n "${EXPECTED_META_HASH:-}" ] && [ "$CUR_HASH" = "$EXPECTED_META_HASH" ]; then
+                    NEW="active:${CUR_HASH}"
+                    [ "$PREV" != "$NEW" ] && notify "✅ Pool params active (${NETWORK}/${DEPLOY}) relays: ${CUR_RELAYS}"
+                  elif [[ "${PREV:-}" == pending:* ]]; then
+                    NEW="active:${CUR_HASH}"
+                    notify "✅ Pool params activated (${NETWORK}/${DEPLOY}) relays: ${CUR_RELAYS}"
+                  else
+                    NEW="idle:${CUR_HASH}"
+                  fi
+                  kubectl -n "$NS" create configmap pool-params-watcher-state --from-literal="${DEPLOY}=${NEW}" \
+                    --dry-run=client -o yaml 2>/dev/null | kubectl -n "$NS" apply -f - >/dev/null 2>&1 || true
+                  exit 0
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: preprod-silem-pool-params-watch
+  namespace: preprod-bp
+  labels:
+    app: preprod-silem
+    component: pool-params-watcher
+spec:
+  schedule: "17 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 180
+      backoffLimit: 0
+      template:
+        spec:
+          serviceAccountName: preprod-silem-selfheal
+          restartPolicy: Never
+          containers:
+            - name: watch
+              image: bitnami/kubectl:latest
+              env:
+                - name: NS
+                  value: preprod-bp
+                - name: DEPLOY
+                  value: preprod-silem
+                - name: POOL_ID
+                  value: pool1knmlnje645g3pnhsujlmcdfk6ynasg9chc6muaadyl4fx3na95u
+                - name: NETWORK
+                  value: preprod
+                - name: NET_FLAG
+                  value: "--testnet-magic 1"
+                - name: EXPECTED_META_HASH
+                  value: a75929f9f617e813c0ca74ddb32f30e137529b9825985a2b0b4dfad8770d7dcb
+                - name: DISCORD_WEBHOOK
+                  valueFrom:
+                    secretKeyRef:
+                      name: pool-params-discord
+                      key: webhook
+                      optional: true
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -uo pipefail
+                  POD=$(kubectl get pods -n "$NS" -l "app=${DEPLOY}" -o jsonpath='{.items[0].metadata.name}')
+                  [ -n "$POD" ] || { echo "ERROR: no pod"; exit 2; }
+                  EVAL=$(kubectl exec -n "$NS" "$POD" -- sh -lc "
+                    cardano-cli conway query pool-state --stake-pool-id ${POOL_ID} ${NET_FLAG} 2>/dev/null | jq -r '
+                      (to_entries[0].value) as \$v |
+                      (\$v.poolParams.spsMetadata.hash // \"none\") as \$ch |
+                      (\$v.futurePoolParams.spsMetadata.hash // \"none\") as \$fh |
+                      ([(\$v.poolParams.spsRelays // [])[] | .[\"single host name\"] | \"\\(.dnsName):\\(.port)\"] | join(\",\")) as \$cr |
+                      (if \$v.futurePoolParams == null then \"\" else
+                        ([(\$v.futurePoolParams.spsRelays // [])[] | .[\"single host name\"] | \"\\(.dnsName):\\(.port)\"] | join(\",\"))
+                       end) as \$fr |
+                      [\$ch, \$fh, \$cr, \$fr] | @tsv
+                    '
+                  ") || { echo "ERROR: query failed"; exit 2; }
+                  IFS=$'\t' read -r CUR_HASH FUT_HASH CUR_RELAYS FUT_RELAYS <<<"$EVAL"
+                  echo "=== ${NETWORK}/${DEPLOY} cur=${CUR_HASH} fut=${FUT_HASH} ==="
+                  notify() {
+                    local msg="$1"; echo "$msg"
+                    [ -z "${DISCORD_WEBHOOK:-}" ] && return 0
+                    local esc; esc=$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+                    curl -sf -H 'Content-Type: application/json' -d "{\"content\":\"${esc}\"}" "$DISCORD_WEBHOOK" >/dev/null || true
+                  }
+                  PREV=$(kubectl -n "$NS" get configmap pool-params-watcher-state -o jsonpath="{.data.${DEPLOY}}" 2>/dev/null || true)
+                  if [ "$FUT_HASH" != "none" ] && [ -n "$FUT_HASH" ]; then
+                    NEW="pending:${FUT_HASH}"
+                    [ "$PREV" != "$NEW" ] && notify "⏳ Pool params pending (${NETWORK}/${DEPLOY}) future \`${FUT_HASH:0:12}…\` relays: ${FUT_RELAYS}"
+                  elif [ -n "${EXPECTED_META_HASH:-}" ] && [ "$CUR_HASH" = "$EXPECTED_META_HASH" ]; then
+                    NEW="active:${CUR_HASH}"
+                    [ "$PREV" != "$NEW" ] && notify "✅ Pool params active (${NETWORK}/${DEPLOY}) relays: ${CUR_RELAYS}"
+                  elif [[ "${PREV:-}" == pending:* ]]; then
+                    NEW="active:${CUR_HASH}"
+                    notify "✅ Pool params activated (${NETWORK}/${DEPLOY}) relays: ${CUR_RELAYS}"
+                  else
+                    NEW="idle:${CUR_HASH}"
+                  fi
+                  kubectl -n "$NS" create configmap pool-params-watcher-state --from-literal="${DEPLOY}=${NEW}" \
+                    --dry-run=client -o yaml 2>/dev/null | kubectl -n "$NS" apply -f - >/dev/null 2>&1 || true
+                  exit 0
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cardano-volcy-pool-params-watch
+  namespace: cardano-volcy
+  labels:
+    app: cardano-volcy
+    component: pool-params-watcher
+spec:
+  schedule: "19 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 180
+      backoffLimit: 0
+      template:
+        spec:
+          serviceAccountName: cardano-volcy-selfheal
+          restartPolicy: Never
+          containers:
+            - name: watch
+              image: bitnami/kubectl:latest
+              env:
+                - name: NS
+                  value: cardano-volcy
+                - name: DEPLOY
+                  value: cardano-volcy
+                - name: POOL_ID
+                  value: pool1u0u2s080a5plun4acn6s70xa3q98ct7skt88l7w6nnwwyl9ecym
+                - name: NETWORK
+                  value: mainnet
+                - name: NET_FLAG
+                  value: "--mainnet"
+                - name: EXPECTED_META_HASH
+                  value: 4d3dc91b669b114495722e45792d875a12e7dfd27013bbf52563fa3a927a8c58
+                - name: DISCORD_WEBHOOK
+                  valueFrom:
+                    secretKeyRef:
+                      name: pool-params-discord
+                      key: webhook
+                      optional: true
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -uo pipefail
+                  POD=$(kubectl get pods -n "$NS" -l "app=${DEPLOY}" -o jsonpath='{.items[0].metadata.name}')
+                  [ -n "$POD" ] || { echo "ERROR: no pod"; exit 2; }
+                  EVAL=$(kubectl exec -n "$NS" "$POD" -- sh -lc "
+                    cardano-cli conway query pool-state --stake-pool-id ${POOL_ID} ${NET_FLAG} 2>/dev/null | jq -r '
+                      (to_entries[0].value) as \$v |
+                      (\$v.poolParams.spsMetadata.hash // \"none\") as \$ch |
+                      (\$v.futurePoolParams.spsMetadata.hash // \"none\") as \$fh |
+                      ([(\$v.poolParams.spsRelays // [])[] | .[\"single host name\"] | \"\\(.dnsName):\\(.port)\"] | join(\",\")) as \$cr |
+                      (if \$v.futurePoolParams == null then \"\" else
+                        ([(\$v.futurePoolParams.spsRelays // [])[] | .[\"single host name\"] | \"\\(.dnsName):\\(.port)\"] | join(\",\"))
+                       end) as \$fr |
+                      [\$ch, \$fh, \$cr, \$fr] | @tsv
+                    '
+                  ") || { echo "ERROR: query failed"; exit 2; }
+                  IFS=$'\t' read -r CUR_HASH FUT_HASH CUR_RELAYS FUT_RELAYS <<<"$EVAL"
+                  echo "=== ${NETWORK}/${DEPLOY} cur=${CUR_HASH} fut=${FUT_HASH} ==="
+                  notify() {
+                    local msg="$1"; echo "$msg"
+                    [ -z "${DISCORD_WEBHOOK:-}" ] && return 0
+                    local esc; esc=$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+                    curl -sf -H 'Content-Type: application/json' -d "{\"content\":\"${esc}\"}" "$DISCORD_WEBHOOK" >/dev/null || true
+                  }
+                  PREV=$(kubectl -n "$NS" get configmap pool-params-watcher-state -o jsonpath="{.data.${DEPLOY}}" 2>/dev/null || true)
+                  if [ "$FUT_HASH" != "none" ] && [ -n "$FUT_HASH" ]; then
+                    NEW="pending:${FUT_HASH}"
+                    [ "$PREV" != "$NEW" ] && notify "⏳ Pool params pending (${NETWORK}/${DEPLOY}) future \`${FUT_HASH:0:12}…\` relays: ${FUT_RELAYS}"
+                  elif [ -n "${EXPECTED_META_HASH:-}" ] && [ "$CUR_HASH" = "$EXPECTED_META_HASH" ]; then
+                    NEW="active:${CUR_HASH}"
+                    [ "$PREV" != "$NEW" ] && notify "✅ Pool params active (${NETWORK}/${DEPLOY}) relays: ${CUR_RELAYS}"
+                  elif [[ "${PREV:-}" == pending:* ]]; then
+                    NEW="active:${CUR_HASH}"
+                    notify "✅ Pool params activated (${NETWORK}/${DEPLOY}) relays: ${CUR_RELAYS}"
+                  else
+                    NEW="idle:${CUR_HASH}"
+                  fi
+                  kubectl -n "$NS" create configmap pool-params-watcher-state --from-literal="${DEPLOY}=${NEW}" \
+                    --dry-run=client -o yaml 2>/dev/null | kubectl -n "$NS" apply -f - >/dev/null 2>&1 || true
+                  exit 0
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: preview-volcy-pool-params-watch
+  namespace: preview-bp
+  labels:
+    app: preview-volcy
+    component: pool-params-watcher
+spec:
+  schedule: "19 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 180
+      backoffLimit: 0
+      template:
+        spec:
+          serviceAccountName: preview-volcy-selfheal
+          restartPolicy: Never
+          containers:
+            - name: watch
+              image: bitnami/kubectl:latest
+              env:
+                - name: NS
+                  value: preview-bp
+                - name: DEPLOY
+                  value: preview-volcy
+                - name: POOL_ID
+                  value: pool1knap9hldvhww0fjqew26sxkfjpj3c8tp8uuj7j3729lzqn9x70r
+                - name: NETWORK
+                  value: preview
+                - name: NET_FLAG
+                  value: "--testnet-magic 2"
+                - name: EXPECTED_META_HASH
+                  value: fe2f5f4e09206964cc02eab9c9c0039587e72240d42b3b56227e6796ee25bfa5
+                - name: DISCORD_WEBHOOK
+                  valueFrom:
+                    secretKeyRef:
+                      name: pool-params-discord
+                      key: webhook
+                      optional: true
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -uo pipefail
+                  POD=$(kubectl get pods -n "$NS" -l "app=${DEPLOY}" -o jsonpath='{.items[0].metadata.name}')
+                  [ -n "$POD" ] || { echo "ERROR: no pod"; exit 2; }
+                  EVAL=$(kubectl exec -n "$NS" "$POD" -- sh -lc "
+                    cardano-cli conway query pool-state --stake-pool-id ${POOL_ID} ${NET_FLAG} 2>/dev/null | jq -r '
+                      (to_entries[0].value) as \$v |
+                      (\$v.poolParams.spsMetadata.hash // \"none\") as \$ch |
+                      (\$v.futurePoolParams.spsMetadata.hash // \"none\") as \$fh |
+                      ([(\$v.poolParams.spsRelays // [])[] | .[\"single host name\"] | \"\\(.dnsName):\\(.port)\"] | join(\",\")) as \$cr |
+                      (if \$v.futurePoolParams == null then \"\" else
+                        ([(\$v.futurePoolParams.spsRelays // [])[] | .[\"single host name\"] | \"\\(.dnsName):\\(.port)\"] | join(\",\"))
+                       end) as \$fr |
+                      [\$ch, \$fh, \$cr, \$fr] | @tsv
+                    '
+                  ") || { echo "ERROR: query failed"; exit 2; }
+                  IFS=$'\t' read -r CUR_HASH FUT_HASH CUR_RELAYS FUT_RELAYS <<<"$EVAL"
+                  echo "=== ${NETWORK}/${DEPLOY} cur=${CUR_HASH} fut=${FUT_HASH} ==="
+                  notify() {
+                    local msg="$1"; echo "$msg"
+                    [ -z "${DISCORD_WEBHOOK:-}" ] && return 0
+                    local esc; esc=$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+                    curl -sf -H 'Content-Type: application/json' -d "{\"content\":\"${esc}\"}" "$DISCORD_WEBHOOK" >/dev/null || true
+                  }
+                  PREV=$(kubectl -n "$NS" get configmap pool-params-watcher-state -o jsonpath="{.data.${DEPLOY}}" 2>/dev/null || true)
+                  if [ "$FUT_HASH" != "none" ] && [ -n "$FUT_HASH" ]; then
+                    NEW="pending:${FUT_HASH}"
+                    [ "$PREV" != "$NEW" ] && notify "⏳ Pool params pending (${NETWORK}/${DEPLOY}) future \`${FUT_HASH:0:12}…\` relays: ${FUT_RELAYS}"
+                  elif [ -n "${EXPECTED_META_HASH:-}" ] && [ "$CUR_HASH" = "$EXPECTED_META_HASH" ]; then
+                    NEW="active:${CUR_HASH}"
+                    [ "$PREV" != "$NEW" ] && notify "✅ Pool params active (${NETWORK}/${DEPLOY}) relays: ${CUR_RELAYS}"
+                  elif [[ "${PREV:-}" == pending:* ]]; then
+                    NEW="active:${CUR_HASH}"
+                    notify "✅ Pool params activated (${NETWORK}/${DEPLOY}) relays: ${CUR_RELAYS}"
+                  else
+                    NEW="idle:${CUR_HASH}"
+                  fi
+                  kubectl -n "$NS" create configmap pool-params-watcher-state --from-literal="${DEPLOY}=${NEW}" \
+                    --dry-run=client -o yaml 2>/dev/null | kubectl -n "$NS" apply -f - >/dev/null 2>&1 || true
+                  exit 0
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: preprod-volcy-pool-params-watch
+  namespace: preprod-bp
+  labels:
+    app: preprod-volcy
+    component: pool-params-watcher
+spec:
+  schedule: "19 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 180
+      backoffLimit: 0
+      template:
+        spec:
+          serviceAccountName: preprod-volcy-selfheal
+          restartPolicy: Never
+          containers:
+            - name: watch
+              image: bitnami/kubectl:latest
+              env:
+                - name: NS
+                  value: preprod-bp
+                - name: DEPLOY
+                  value: preprod-volcy
+                - name: POOL_ID
+                  value: pool1rr53gk9vaxqhvm0uuvyu4yzcvuc5zxqktvcl39k9swhewvaf7t2
+                - name: NETWORK
+                  value: preprod
+                - name: NET_FLAG
+                  value: "--testnet-magic 1"
+                - name: EXPECTED_META_HASH
+                  value: e4e8907f6ce5e205ec1c4e2b77e9bfc18ff4306ce65b38eef7d3310e1f03978d
+                - name: DISCORD_WEBHOOK
+                  valueFrom:
+                    secretKeyRef:
+                      name: pool-params-discord
+                      key: webhook
+                      optional: true
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -uo pipefail
+                  POD=$(kubectl get pods -n "$NS" -l "app=${DEPLOY}" -o jsonpath='{.items[0].metadata.name}')
+                  [ -n "$POD" ] || { echo "ERROR: no pod"; exit 2; }
+                  EVAL=$(kubectl exec -n "$NS" "$POD" -- sh -lc "
+                    cardano-cli conway query pool-state --stake-pool-id ${POOL_ID} ${NET_FLAG} 2>/dev/null | jq -r '
+                      (to_entries[0].value) as \$v |
+                      (\$v.poolParams.spsMetadata.hash // \"none\") as \$ch |
+                      (\$v.futurePoolParams.spsMetadata.hash // \"none\") as \$fh |
+                      ([(\$v.poolParams.spsRelays // [])[] | .[\"single host name\"] | \"\\(.dnsName):\\(.port)\"] | join(\",\")) as \$cr |
+                      (if \$v.futurePoolParams == null then \"\" else
+                        ([(\$v.futurePoolParams.spsRelays // [])[] | .[\"single host name\"] | \"\\(.dnsName):\\(.port)\"] | join(\",\"))
+                       end) as \$fr |
+                      [\$ch, \$fh, \$cr, \$fr] | @tsv
+                    '
+                  ") || { echo "ERROR: query failed"; exit 2; }
+                  IFS=$'\t' read -r CUR_HASH FUT_HASH CUR_RELAYS FUT_RELAYS <<<"$EVAL"
+                  echo "=== ${NETWORK}/${DEPLOY} cur=${CUR_HASH} fut=${FUT_HASH} ==="
+                  notify() {
+                    local msg="$1"; echo "$msg"
+                    [ -z "${DISCORD_WEBHOOK:-}" ] && return 0
+                    local esc; esc=$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+                    curl -sf -H 'Content-Type: application/json' -d "{\"content\":\"${esc}\"}" "$DISCORD_WEBHOOK" >/dev/null || true
+                  }
+                  PREV=$(kubectl -n "$NS" get configmap pool-params-watcher-state -o jsonpath="{.data.${DEPLOY}}" 2>/dev/null || true)
+                  if [ "$FUT_HASH" != "none" ] && [ -n "$FUT_HASH" ]; then
+                    NEW="pending:${FUT_HASH}"
+                    [ "$PREV" != "$NEW" ] && notify "⏳ Pool params pending (${NETWORK}/${DEPLOY}) future \`${FUT_HASH:0:12}…\` relays: ${FUT_RELAYS}"
+                  elif [ -n "${EXPECTED_META_HASH:-}" ] && [ "$CUR_HASH" = "$EXPECTED_META_HASH" ]; then
+                    NEW="active:${CUR_HASH}"
+                    [ "$PREV" != "$NEW" ] && notify "✅ Pool params active (${NETWORK}/${DEPLOY}) relays: ${CUR_RELAYS}"
+                  elif [[ "${PREV:-}" == pending:* ]]; then
+                    NEW="active:${CUR_HASH}"
+                    notify "✅ Pool params activated (${NETWORK}/${DEPLOY}) relays: ${CUR_RELAYS}"
+                  else
+                    NEW="idle:${CUR_HASH}"
+                  fi
+                  kubectl -n "$NS" create configmap pool-params-watcher-state --from-literal="${DEPLOY}=${NEW}" \
+                    --dry-run=client -o yaml 2>/dev/null | kubectl -n "$NS" apply -f - >/dev/null 2>&1 || true
+                  exit 0
