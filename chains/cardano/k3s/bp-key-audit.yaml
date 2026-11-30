@@ -1,95 +1,24 @@
-# bp-key-audit.yaml — Daily audit that a block producer holds ONLY hot keys in
-# plaintext. Any sensitive *.skey left decrypted (e.g. after a CNTools Decrypt
-# that was never re-encrypted) is reported to Discord and fails the job.
+# bp-key-audit.yaml — OBSERVE-ONLY daily plaintext key audit on BPs.
 #
-# Mirrors the existing *-kes-monitor pattern: reuses the <ns>-selfheal
-# ServiceAccount (already has pods/exec), bitnami/kubectl image, daily schedule.
+# READ-ONLY. Never restarts pods. Never encrypts/deletes keys.
+# Fails the Job (and optionally Discord) if sensitive *.skey are plaintext.
+# Hot keys (hot.skey / kes.skey / vrf.skey) are allowed plaintext.
 #
-# The Discord webhook is supplied out-of-band as a Secret (NOT in git):
+# Optional Discord:
 #   kubectl -n <ns> create secret generic bp-key-audit-discord \
-#       --from-literal=webhook='https://discord.com/api/webhooks/...'
+#     --from-literal=webhook='https://discord.com/api/webhooks/...'
 #
-# Apply on main1:
-#   kubectl apply -f chains/cardano/k3s/bp-key-audit.yaml
+# Apply:
+#   main1: cardano-volcy / cardano-silem
+#   main2: preview-bp / preprod-bp
 ---
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: cmainnet-bp-key-audit
-  namespace: cmainnet-bp
+  name: cardano-volcy-key-audit
+  namespace: cardano-volcy
   labels:
-    app: cmainnet-bp
-    component: key-audit
-spec:
-  schedule: "30 6 * * *"          # daily, 30m after kes-monitor
-  concurrencyPolicy: Forbid
-  successfulJobsHistoryLimit: 3
-  failedJobsHistoryLimit: 3
-  jobTemplate:
-    spec:
-      activeDeadlineSeconds: 180
-      backoffLimit: 0
-      template:
-        spec:
-          serviceAccountName: cmainnet-bp-selfheal
-          restartPolicy: Never
-          containers:
-            - name: key-audit
-              image: bitnami/kubectl:latest
-              env:
-                - name: NS
-                  value: "cmainnet-bp"
-                - name: DEPLOY
-                  value: "cmainnet-bp"
-                - name: POOL
-                  value: "volcy"
-                - name: DISCORD_WEBHOOK
-                  valueFrom:
-                    secretKeyRef:
-                      name: bp-key-audit-discord
-                      key: webhook
-              command:
-                - /bin/bash
-                - -c
-                - |
-                  set -uo pipefail
-                  PRIV=/opt/cardano/cnode/priv
-                  POD=$(kubectl get pods -n "$NS" -l app="$DEPLOY" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
-                  if [ -z "$POD" ]; then echo "ERROR: no BP pod in $NS"; exit 1; fi
-
-                  # Plaintext sensitive keys = any *.skey that is NOT a hot key.
-                  # Hot keys (kes/hot/vrf.skey) must stay plaintext; *.skey.gpg is fine.
-                  PLAIN=$(kubectl exec -n "$NS" "$POD" -- sh -c \
-                    "find $PRIV -type f -name '*.skey' ! -name 'kes.skey' ! -name 'hot.skey' ! -name 'vrf.skey' 2>/dev/null" \
-                    2>/dev/null | sort)
-                  COUNT=$(printf '%s\n' "$PLAIN" | grep -c . || true)
-
-                  echo "=== BP key audit: $DEPLOY (pool=$POOL) ==="
-                  echo "plaintext sensitive keys: $COUNT"
-                  printf '%s\n' "$PLAIN"
-
-                  if [ "${COUNT:-0}" -eq 0 ]; then
-                    echo "OK: only hot keys plaintext"
-                    exit 0
-                  fi
-
-                  # Build a Discord message (trim to first 25 paths, stay < 2000 chars).
-                  LIST=$(printf '%s\n' "$PLAIN" | sed "s#${PRIV}/##" | head -25 | sed 's/^/> /')
-                  MSG="🔴 **BP key audit: ${DEPLOY} (${POOL})**\nFound **${COUNT}** sensitive key(s) in PLAINTEXT on a hot block producer.\nRe-encrypt in CNTools (Wallet/Pool → Encrypt) or air-gap.\n${LIST}"
-                  if [ -n "${DISCORD_WEBHOOK:-}" ]; then
-                    PAYLOAD=$(printf '{"content":"%s"}' "$(printf '%b' "$MSG" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')")
-                    curl -sf -H 'Content-Type: application/json' -d "$PAYLOAD" "$DISCORD_WEBHOOK" >/dev/null \
-                      && echo "Discord alert sent" || echo "WARN: Discord post failed"
-                  fi
-                  exit 1
----
-apiVersion: batch/v1
-kind: CronJob
-metadata:
-  name: haiti-bp-key-audit
-  namespace: haiti-bp
-  labels:
-    app: haiti-bp
+    app: cardano-volcy
     component: key-audit
 spec:
   schedule: "30 6 * * *"
@@ -102,23 +31,24 @@ spec:
       backoffLimit: 0
       template:
         spec:
-          serviceAccountName: haiti-bp-selfheal
+          serviceAccountName: cardano-volcy-selfheal
           restartPolicy: Never
           containers:
             - name: key-audit
               image: bitnami/kubectl:latest
               env:
                 - name: NS
-                  value: "haiti-bp"
+                  value: cardano-volcy
                 - name: DEPLOY
-                  value: "haiti-bp"
+                  value: cardano-volcy
                 - name: POOL
-                  value: "silem"
+                  value: VOLCY
                 - name: DISCORD_WEBHOOK
                   valueFrom:
                     secretKeyRef:
                       name: bp-key-audit-discord
                       key: webhook
+                      optional: true
               command:
                 - /bin/bash
                 - -c
@@ -127,26 +57,208 @@ spec:
                   PRIV=/opt/cardano/cnode/priv
                   POD=$(kubectl get pods -n "$NS" -l app="$DEPLOY" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
                   if [ -z "$POD" ]; then echo "ERROR: no BP pod in $NS"; exit 1; fi
-
                   PLAIN=$(kubectl exec -n "$NS" "$POD" -- sh -c \
                     "find $PRIV -type f -name '*.skey' ! -name 'kes.skey' ! -name 'hot.skey' ! -name 'vrf.skey' 2>/dev/null" \
                     2>/dev/null | sort)
                   COUNT=$(printf '%s\n' "$PLAIN" | grep -c . || true)
-
-                  echo "=== BP key audit: $DEPLOY (pool=$POOL) ==="
+                  echo "=== BP key audit: $DEPLOY (pool=$POOL) OBSERVE-ONLY ==="
                   echo "plaintext sensitive keys: $COUNT"
                   printf '%s\n' "$PLAIN"
-
                   if [ "${COUNT:-0}" -eq 0 ]; then
                     echo "OK: only hot keys plaintext"
                     exit 0
                   fi
-
                   LIST=$(printf '%s\n' "$PLAIN" | sed "s#${PRIV}/##" | head -25 | sed 's/^/> /')
-                  MSG="🔴 **BP key audit: ${DEPLOY} (${POOL})**\nFound **${COUNT}** sensitive key(s) in PLAINTEXT on a hot block producer.\nRe-encrypt in CNTools (Wallet/Pool → Encrypt) or air-gap.\n${LIST}"
+                  MSG="🔴 **BP key audit: ${DEPLOY} (${POOL})**\nFound **${COUNT}** sensitive key(s) in PLAINTEXT.\nRe-encrypt (CNTools) or air-gap. Observe-only — no node restart.\n${LIST}"
                   if [ -n "${DISCORD_WEBHOOK:-}" ]; then
                     PAYLOAD=$(printf '{"content":"%s"}' "$(printf '%b' "$MSG" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')")
                     curl -sf -H 'Content-Type: application/json' -d "$PAYLOAD" "$DISCORD_WEBHOOK" >/dev/null \
                       && echo "Discord alert sent" || echo "WARN: Discord post failed"
+                  fi
+                  exit 1
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cardano-silem-key-audit
+  namespace: cardano-silem
+  labels:
+    app: cardano-silem
+    component: key-audit
+spec:
+  schedule: "35 6 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 180
+      backoffLimit: 0
+      template:
+        spec:
+          serviceAccountName: cardano-silem-selfheal
+          restartPolicy: Never
+          containers:
+            - name: key-audit
+              image: bitnami/kubectl:latest
+              env:
+                - name: NS
+                  value: cardano-silem
+                - name: DEPLOY
+                  value: cardano-silem
+                - name: POOL
+                  value: SILEM
+                - name: DISCORD_WEBHOOK
+                  valueFrom:
+                    secretKeyRef:
+                      name: bp-key-audit-discord
+                      key: webhook
+                      optional: true
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -uo pipefail
+                  PRIV=/opt/cardano/cnode/priv
+                  POD=$(kubectl get pods -n "$NS" -l app="$DEPLOY" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+                  if [ -z "$POD" ]; then echo "ERROR: no BP pod in $NS"; exit 1; fi
+                  # Also treat missing cold.skey.gpg after a decrypt session as worth noting via PLAIN list only.
+                  PLAIN=$(kubectl exec -n "$NS" "$POD" -- sh -c \
+                    "find $PRIV -type f -name '*.skey' ! -name 'kes.skey' ! -name 'hot.skey' ! -name 'vrf.skey' 2>/dev/null" \
+                    2>/dev/null | sort)
+                  COUNT=$(printf '%s\n' "$PLAIN" | grep -c . || true)
+                  echo "=== BP key audit: $DEPLOY (pool=$POOL) OBSERVE-ONLY ==="
+                  echo "plaintext sensitive keys: $COUNT"
+                  printf '%s\n' "$PLAIN"
+                  if [ "${COUNT:-0}" -eq 0 ]; then
+                    echo "OK: only hot keys plaintext"
+                    exit 0
+                  fi
+                  LIST=$(printf '%s\n' "$PLAIN" | sed "s#${PRIV}/##" | head -25 | sed 's/^/> /')
+                  MSG="🔴 **BP key audit: ${DEPLOY} (${POOL})**\nFound **${COUNT}** sensitive key(s) in PLAINTEXT.\nRe-encrypt (CNTools) or air-gap. Observe-only — no node restart.\n${LIST}"
+                  if [ -n "${DISCORD_WEBHOOK:-}" ]; then
+                    PAYLOAD=$(printf '{"content":"%s"}' "$(printf '%b' "$MSG" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')")
+                    curl -sf -H 'Content-Type: application/json' -d "$PAYLOAD" "$DISCORD_WEBHOOK" >/dev/null \
+                      && echo "Discord alert sent" || echo "WARN: Discord post failed"
+                  fi
+                  exit 1
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: preview-silem-key-audit
+  namespace: preview-bp
+  labels:
+    app: preview-silem
+    component: key-audit
+spec:
+  schedule: "40 6 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 180
+      backoffLimit: 0
+      template:
+        spec:
+          serviceAccountName: preview-silem-selfheal
+          restartPolicy: Never
+          containers:
+            - name: key-audit
+              image: bitnami/kubectl:latest
+              env:
+                - name: NS
+                  value: preview-bp
+                - name: DEPLOY
+                  value: preview-silem
+                - name: POOL
+                  value: SILEM
+                - name: DISCORD_WEBHOOK
+                  valueFrom:
+                    secretKeyRef:
+                      name: bp-key-audit-discord
+                      key: webhook
+                      optional: true
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -uo pipefail
+                  PRIV=/opt/cardano/cnode/priv
+                  POD=$(kubectl get pods -n "$NS" -l app="$DEPLOY" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+                  [ -n "$POD" ] || { echo "ERROR: no pod"; exit 1; }
+                  PLAIN=$(kubectl exec -n "$NS" "$POD" -- sh -c \
+                    "find $PRIV -type f -name '*.skey' ! -name 'kes.skey' ! -name 'hot.skey' ! -name 'vrf.skey' 2>/dev/null" \
+                    2>/dev/null | sort)
+                  COUNT=$(printf '%s\n' "$PLAIN" | grep -c . || true)
+                  echo "=== BP key audit: $DEPLOY OBSERVE-ONLY plaintext=$COUNT ==="
+                  printf '%s\n' "$PLAIN"
+                  [ "${COUNT:-0}" -eq 0 ] && exit 0
+                  if [ -n "${DISCORD_WEBHOOK:-}" ]; then
+                    LIST=$(printf '%s\n' "$PLAIN" | sed "s#${PRIV}/##" | head -15 | sed 's/^/> /')
+                    MSG="🔴 **BP key audit: ${DEPLOY}** plaintext=${COUNT}\n${LIST}"
+                    PAYLOAD=$(printf '{"content":"%s"}' "$(printf '%b' "$MSG" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')")
+                    curl -sf -H 'Content-Type: application/json' -d "$PAYLOAD" "$DISCORD_WEBHOOK" >/dev/null || true
+                  fi
+                  exit 1
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: preprod-silem-key-audit
+  namespace: preprod-bp
+  labels:
+    app: preprod-silem
+    component: key-audit
+spec:
+  schedule: "45 6 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 180
+      backoffLimit: 0
+      template:
+        spec:
+          serviceAccountName: preprod-silem-selfheal
+          restartPolicy: Never
+          containers:
+            - name: key-audit
+              image: bitnami/kubectl:latest
+              env:
+                - name: NS
+                  value: preprod-bp
+                - name: DEPLOY
+                  value: preprod-silem
+                - name: POOL
+                  value: SILEM
+                - name: DISCORD_WEBHOOK
+                  valueFrom:
+                    secretKeyRef:
+                      name: bp-key-audit-discord
+                      key: webhook
+                      optional: true
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -uo pipefail
+                  PRIV=/opt/cardano/cnode/priv
+                  POD=$(kubectl get pods -n "$NS" -l app="$DEPLOY" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+                  [ -n "$POD" ] || { echo "ERROR: no pod"; exit 1; }
+                  PLAIN=$(kubectl exec -n "$NS" "$POD" -- sh -c \
+                    "find $PRIV -type f -name '*.skey' ! -name 'kes.skey' ! -name 'hot.skey' ! -name 'vrf.skey' 2>/dev/null" \
+                    2>/dev/null | sort)
+                  COUNT=$(printf '%s\n' "$PLAIN" | grep -c . || true)
+                  echo "=== BP key audit: $DEPLOY OBSERVE-ONLY plaintext=$COUNT ==="
+                  printf '%s\n' "$PLAIN"
+                  [ "${COUNT:-0}" -eq 0 ] && exit 0
+                  if [ -n "${DISCORD_WEBHOOK:-}" ]; then
+                    LIST=$(printf '%s\n' "$PLAIN" | sed "s#${PRIV}/##" | head -15 | sed 's/^/> /')
+                    MSG="🔴 **BP key audit: ${DEPLOY}** plaintext=${COUNT}\n${LIST}"
+                    PAYLOAD=$(printf '{"content":"%s"}' "$(printf '%b' "$MSG" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')")
+                    curl -sf -H 'Content-Type: application/json' -d "$PAYLOAD" "$DISCORD_WEBHOOK" >/dev/null || true
                   fi
                   exit 1
