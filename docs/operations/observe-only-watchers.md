@@ -40,7 +40,14 @@ ssh main2 'sudo k3s kubectl apply -f -' < chains/cardano/k3s/bp-key-audit.yaml
 ssh main1 'sudo k3s kubectl apply -f -' < chains/cardano/k3s/relay-offline-watcher.yaml
 ```
 
-State ConfigMap writes may WARN if the selfheal Role lacks `configmaps` — jobs still exit 0.
+Pool-params state ConfigMaps need RBAC (apply with the CronJobs):
+
+```bash
+ssh main1 'sudo k3s kubectl apply -f -' < chains/cardano/k3s/pool-params-watcher-rbac.yaml
+ssh main2 'sudo k3s kubectl apply -f -' < chains/cardano/k3s/pool-params-watcher-rbac.yaml
+```
+
+Without that Role, Discord may re-fire the same “active/pending” every hour.
 
 ## Discord (optional)
 
