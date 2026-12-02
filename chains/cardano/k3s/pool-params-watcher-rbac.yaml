@@ -1,0 +1,152 @@
+# pool-params-watcher-rbac.yaml — ConfigMap state for observe-only pool-params CronJobs.
+#
+# Selfheal SAs can exec/query but lacked configmaps write, so Discord re-fired
+# every hour. This Role only adds get/create/update/patch on configmaps.
+#
+# Apply:
+#   main1: cardano-* docs
+#   main2: preview-bp / preprod-bp docs
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pool-params-watcher-state
+  namespace: cardano-silem
+  labels:
+    component: pool-params-watcher
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pool-params-watcher-state
+  namespace: cardano-silem
+  labels:
+    component: pool-params-watcher
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pool-params-watcher-state
+subjects:
+  - kind: ServiceAccount
+    name: cardano-silem-selfheal
+    namespace: cardano-silem
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pool-params-watcher-state
+  namespace: cardano-volcy
+  labels:
+    component: pool-params-watcher
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pool-params-watcher-state
+  namespace: cardano-volcy
+  labels:
+    component: pool-params-watcher
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pool-params-watcher-state
+subjects:
+  - kind: ServiceAccount
+    name: cardano-volcy-selfheal
+    namespace: cardano-volcy
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pool-params-watcher-state
+  namespace: preview-bp
+  labels:
+    component: pool-params-watcher
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pool-params-watcher-state-silem
+  namespace: preview-bp
+  labels:
+    component: pool-params-watcher
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pool-params-watcher-state
+subjects:
+  - kind: ServiceAccount
+    name: preview-silem-selfheal
+    namespace: preview-bp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pool-params-watcher-state-volcy
+  namespace: preview-bp
+  labels:
+    component: pool-params-watcher
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pool-params-watcher-state
+subjects:
+  - kind: ServiceAccount
+    name: preview-volcy-selfheal
+    namespace: preview-bp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pool-params-watcher-state
+  namespace: preprod-bp
+  labels:
+    component: pool-params-watcher
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pool-params-watcher-state-silem
+  namespace: preprod-bp
+  labels:
+    component: pool-params-watcher
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pool-params-watcher-state
+subjects:
+  - kind: ServiceAccount
+    name: preprod-silem-selfheal
+    namespace: preprod-bp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pool-params-watcher-state-volcy
+  namespace: preprod-bp
+  labels:
+    component: pool-params-watcher
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pool-params-watcher-state
+subjects:
+  - kind: ServiceAccount
+    name: preprod-volcy-selfheal
+    namespace: preprod-bp
