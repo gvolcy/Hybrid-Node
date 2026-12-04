@@ -15,10 +15,10 @@
 # ----- Build Arguments -----
 # Leios weekly pin: NODE_BUILD_REF is the cardano-node git rev from the
 # official ouroboros-leios x86_64-linux tarball (chains/leios/versions.env).
-# rc-2026w47 builds from leios-prototype; reports "11.2.0.164".
+# rc-2026w49 builds from leios-main; reports "11.3.0.164".
 ARG NODE_REPO=https://github.com/IntersectMBO/cardano-node.git
-ARG NODE_BUILD_REF=b9c1dbea7dd2affa4fe06403720c09ffcdcc2c13
-ARG CLI_VERSION=leios-prototype
+ARG NODE_BUILD_REF=2570ee812fa2b9b604d09c09d0b75f2257ea2ae8
+ARG CLI_VERSION=11.7.0.0
 ARG GHC_VERSION=9.6.7
 ARG CABAL_VERSION=3.12.1.0
 ARG HASKELL_IMAGE_TAG=9.6.7-3.12.1.0-3
