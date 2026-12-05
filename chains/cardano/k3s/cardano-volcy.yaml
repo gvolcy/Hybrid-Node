@@ -1,0 +1,674 @@
+# ============================================================================
+# cardano-volcy — Cardano mainnet Block Producer on K3s (main1)
+# Image: ghcr.io/gvolcy/hybrid-node:cardano-11.1.3
+# HostPaths intentionally keep legacy directory names under
+# /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/ (no ImmDB move).
+# Apply: kubectl apply -f cardano-volcy.yaml
+#        kubectl apply -f cardano-volcy-deploy.json  # if env bools matter; YAML may coerce
+# PT_API_KEY must be set before apply (placeholder CHANGE_ME).
+# ============================================================================
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cardano-volcy
+  labels:
+    pool: VOLCY
+    network: mainnet
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: cardano-volcy
+    network: mainnet
+    pool: VOLCY
+  name: cardano-volcy
+  namespace: cardano-volcy
+spec:
+  progressDeadlineSeconds: 600
+  replicas: 1
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: cardano-volcy
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      annotations:
+        kubectl.kubernetes.io/restartedAt: '2026-10-27T19:06:48Z'
+      labels:
+        app: cardano-volcy
+        network: mainnet
+        pool: VOLCY
+    spec:
+      containers:
+      - env:
+        - name: NETWORK
+          value: mainnet
+        - name: CPU_CORES
+          value: '10'
+        - name: UPDATE_CHECK
+          value: N
+        - name: CNODE_PORT
+          value: '8780'
+        - name: POOL_NAME
+          value: volcy
+        - name: POOL_DIR
+          value: /opt/cardano/cnode/priv/pool/volcy
+        - name: POOL_ID
+          value: e3f8a83cefed03fe4ebdc4f50f3cdd880a7c2fd0b2ce7ff9da9cdce2
+        - name: POOL_TICKER
+          value: VOLCY
+        - name: PT_API_KEY
+          value: CHANGE_ME
+        - name: CARDANO_BLOCK_PRODUCER
+          value: 'true'
+        - name: MITHRIL_SIGNER_ENABLED
+          value: Y
+        - name: CNCLI_ENABLED
+          value: Y
+        - name: EKG_HOST
+          value: 0.0.0.0
+        - name: PROMETHEUS_HOST
+          value: 0.0.0.0
+        - name: PROMETHEUS_PORT
+          value: '12798'
+        - name: TOPOLOGY
+          value: /opt/cardano/cnode/files/topology-custom/topology.json
+        - name: RTS_OPTS
+          value: -N10 -I0 -A64m -qg -qb --disable-delayed-os-memory-return
+        image: ghcr.io/gvolcy/hybrid-node:cardano-11.1.3
+        imagePullPolicy: Always
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/bash
+              - -c
+              - killall -s SIGINT cardano-node; echo Sent SIGINT, waiting for clean
+                shutdown...; for i in $(seq 1 280); do [ -f /opt/cardano/cnode/db/clean
+                ] && echo Clean shutdown confirmed && exit 0; sleep 1; done; echo
+                Timeout waiting for clean shutdown
+        livenessProbe:
+          failureThreshold: 20
+          initialDelaySeconds: 60
+          periodSeconds: 30
+          successThreshold: 1
+          tcpSocket:
+            port: cardano
+          timeoutSeconds: 5
+        name: cardano-node
+        ports:
+        - containerPort: 8780
+          hostPort: 8780
+          name: cardano
+          protocol: TCP
+        - containerPort: 12798
+          name: prometheus
+          protocol: TCP
+        - containerPort: 12808
+          name: ekg
+          protocol: TCP
+        - containerPort: 9090
+          name: mithril
+          protocol: TCP
+        readinessProbe:
+          failureThreshold: 10
+          initialDelaySeconds: 60
+          periodSeconds: 10
+          successThreshold: 1
+          tcpSocket:
+            port: cardano
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: '12'
+            memory: 28Gi
+          requests:
+            cpu: '6'
+            memory: 18Gi
+        startupProbe:
+          failureThreshold: 2880
+          initialDelaySeconds: 120
+          periodSeconds: 30
+          successThreshold: 1
+          tcpSocket:
+            port: cardano
+          timeoutSeconds: 5
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        volumeMounts:
+        - mountPath: /opt/cardano/cnode/db
+          name: db
+        - mountPath: /opt/cardano/cnode/priv
+          name: priv
+        - mountPath: /opt/cardano/cnode/mithril
+          name: mithril
+        - mountPath: /opt/cardano/cnode/scripts
+          name: scripts
+        - mountPath: /opt/cardano/cnode/logs
+          name: logs
+        - mountPath: /opt/cardano/cnode/sockets
+          name: sockets
+        - mountPath: /opt/cardano/cnode/guild-db
+          name: guild-db
+        - mountPath: /opt/cardano/cnode/files/topology-custom
+          name: files
+      dnsPolicy: ClusterFirst
+      hostname: cardano-volcy
+      imagePullSecrets:
+      - name: ghcr-creds
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext: {}
+      terminationGracePeriodSeconds: 60
+      tolerations:
+      - effect: NoSchedule
+        key: node.kubernetes.io/disk-pressure
+        operator: Exists
+      volumes:
+      - hostPath:
+          path: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/db
+          type: DirectoryOrCreate
+        name: db
+      - hostPath:
+          path: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/priv
+          type: Directory
+        name: priv
+      - hostPath:
+          path: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/mithril
+          type: DirectoryOrCreate
+        name: mithril
+      - hostPath:
+          path: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/scripts
+          type: DirectoryOrCreate
+        name: scripts
+      - hostPath:
+          path: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/logs
+          type: DirectoryOrCreate
+        name: logs
+      - hostPath:
+          path: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/sockets
+          type: DirectoryOrCreate
+        name: sockets
+      - hostPath:
+          path: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/guild-db
+          type: DirectoryOrCreate
+        name: guild-db
+      - hostPath:
+          path: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/files
+          type: Directory
+        name: files
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cardano-volcy-service
+  namespace: cardano-volcy
+spec:
+  type: NodePort
+  selector:
+    app: cardano-volcy
+  ports:
+  - name: cardano
+    port: 8780
+    targetPort: 8780
+    protocol: TCP
+    nodePort: 30780
+  - name: prometheus
+    port: 12798
+    targetPort: 12798
+    protocol: TCP
+    nodePort: 30798
+  - name: mithril
+    port: 9090
+    targetPort: 9090
+    protocol: TCP
+    nodePort: 30090
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bp-relay-only
+  namespace: cardano-volcy
+spec:
+  ingress:
+  - from:
+    - ipBlock:
+        cidr: 142.127.64.153/32
+    - ipBlock:
+        cidr: 142.170.118.6/32
+    - ipBlock:
+        cidr: 138.229.21.34/32
+    - ipBlock:
+        cidr: 100.110.37.42/32
+    - ipBlock:
+        cidr: 100.103.135.9/32
+    - ipBlock:
+        cidr: 100.125.176.60/32
+    ports:
+    - port: 8780
+      protocol: TCP
+  - from:
+    - ipBlock:
+        cidr: 10.42.0.0/16
+  - from:
+    - ipBlock:
+        cidr: 10.43.0.0/16
+  - from:
+    - ipBlock:
+        cidr: 127.0.0.0/8
+  podSelector:
+    matchLabels:
+      app: cardano-volcy
+  policyTypes:
+  - Ingress
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cardano-volcy-mithril-keeper
+  namespace: cardano-volcy
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cardano-volcy-selfheal
+  namespace: cardano-volcy
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cardano-volcy-mithril-keeper
+  namespace: cardano-volcy
+rules:
+- apiGroups:
+  - ''
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+- apiGroups:
+  - ''
+  resources:
+  - pods/exec
+  verbs:
+  - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cardano-volcy-selfheal
+  namespace: cardano-volcy
+rules:
+- apiGroups:
+  - ''
+  resources:
+  - pods
+  - pods/exec
+  verbs:
+  - get
+  - list
+  - create
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - get
+  - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: db-snapshot
+  namespace: cardano-volcy
+rules:
+- apiGroups:
+  - ''
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+- apiGroups:
+  - ''
+  resources:
+  - pods/exec
+  verbs:
+  - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cardano-volcy-mithril-keeper
+  namespace: cardano-volcy
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cardano-volcy-mithril-keeper
+subjects:
+- kind: ServiceAccount
+  name: cardano-volcy-mithril-keeper
+  namespace: cardano-volcy
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cardano-volcy-selfheal
+  namespace: cardano-volcy
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cardano-volcy-selfheal
+subjects:
+- kind: ServiceAccount
+  name: cardano-volcy-selfheal
+  namespace: cardano-volcy
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: db-snapshot
+  namespace: cardano-volcy
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: db-snapshot
+subjects:
+- kind: ServiceAccount
+  name: default
+  namespace: cardano-volcy
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cardano-volcy-db-snapshot
+  namespace: cardano-volcy
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    metadata: {}
+    spec:
+      activeDeadlineSeconds: 7200
+      backoffLimit: 1
+      template:
+        metadata: {}
+        spec:
+          containers:
+          - command:
+            - /bin/bash
+            - -c
+            - "DEPLOY=\"cardano-volcy\"\nNS=\"cardano-volcy\"\nSNAPSHOT_DIR=\"/snapshots\"\
+              \nMAX_SNAPSHOTS=2\nTIMESTAMP=$(date +%Y%m%d-%H%M%S)\nOUT=\"${SNAPSHOT_DIR}/db-${DEPLOY}-${TIMESTAMP}.tar.gz\"\
+              \n\necho \"=== DB Snapshot: $DEPLOY @ $TIMESTAMP ===\"\n\nPOD=$(kubectl\
+              \ get pods -n $NS -l app=$DEPLOY --field-selector=status.phase=Running\
+              \ -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)\nif [ -z \"$POD\"\
+              \ ]; then\n  echo \"ERROR: No running BP pod found!\"\n  exit 1\nfi\n\
+              \nDB_SIZE=$(kubectl exec -n $NS $POD -- du -sh /opt/cardano/cnode/db\
+              \ | awk '{print $1}')\necho \"Current DB size: $DB_SIZE\"\necho \"Creating\
+              \ snapshot to $OUT ...\"\n\nset +e\nkubectl exec -n $NS $POD -- tar\
+              \ --warning=no-file-changed --ignore-failed-read -C /opt/cardano/cnode\
+              \ -czf - db > \"$OUT\"\nrc=$?\nset -e\n\nif [ ! -s \"$OUT\" ]; then\n\
+              \  echo \"ERROR: Snapshot file missing or empty (tar rc=$rc)\"\n  rm\
+              \ -f \"$OUT\"\n  exit 1\nfi\n# tar exits 1 when files change during\
+              \ read \u2014 expected on a live ChainDB\nif [ \"$rc\" -gt 1 ]; then\n\
+              \  echo \"ERROR: tar failed with rc=$rc\"\n  rm -f \"$OUT\"\n  exit\
+              \ 1\nfi\n\nSNAP_SIZE=$(du -sh \"$OUT\" | awk '{print $1}')\necho \"\
+              Snapshot created: $(basename \"$OUT\") ($SNAP_SIZE) tar_rc=$rc\"\n\n\
+              cd \"$SNAPSHOT_DIR\"\nls -t db-${DEPLOY}-*.tar.gz 2>/dev/null | tail\
+              \ -n +$((MAX_SNAPSHOTS + 1)) | xargs -r rm -v\necho \"=== Snapshot complete\
+              \ ===\"\nls -lh db-${DEPLOY}-*.tar.gz\n"
+            image: bitnami/kubectl:latest
+            imagePullPolicy: Always
+            name: db-snapshot
+            resources: {}
+            terminationMessagePath: /dev/termination-log
+            terminationMessagePolicy: File
+            volumeMounts:
+            - mountPath: /snapshots
+              name: snapshots
+          dnsPolicy: ClusterFirst
+          restartPolicy: OnFailure
+          schedulerName: default-scheduler
+          securityContext: {}
+          serviceAccount: cardano-volcy-selfheal
+          serviceAccountName: cardano-volcy-selfheal
+          terminationGracePeriodSeconds: 30
+          volumes:
+          - hostPath:
+              path: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/snapshots
+              type: DirectoryOrCreate
+            name: snapshots
+  schedule: 0 3 * * 0
+  successfulJobsHistoryLimit: 1
+  suspend: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cardano-volcy-kes-monitor
+  namespace: cardano-volcy
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata: {}
+    spec:
+      template:
+        metadata: {}
+        spec:
+          containers:
+          - command:
+            - /bin/bash
+            - -c
+            - "DEPLOY=\"cardano-volcy\"\nNS=\"cardano-volcy\"\nPROM_PORT=12798\nKES_WARN_THRESHOLD=10\n\
+              POD=$(kubectl get pods -n $NS -l app=$DEPLOY -o jsonpath='{.items[0].metadata.name}'\
+              \ 2>/dev/null)\nif [ -z \"$POD\" ]; then\n  echo \"ERROR: No running\
+              \ BP pod found!\"\n  exit 1\nfi\nMETRICS=$(kubectl exec -n $NS $POD\
+              \ -- curl -sf localhost:${PROM_PORT}/metrics 2>/dev/null || true)\n\
+              metric() { printf '%s\\n' \"$METRICS\" | awk -v k=\"$1\" '$1==k {print\
+              \ $2; exit}'; }\nREMAINING=$(metric cardano_node_metrics_remainingKESPeriods_int)\n\
+              CURRENT=$(metric cardano_node_metrics_currentKESPeriod_int)\nEXPIRY=$(metric\
+              \ cardano_node_metrics_operationalCertificateExpiryKESPeriod_int)\n\
+              case $REMAINING in\n  ''|*[!0-9]*) echo \"CRITICAL: Could not read KES\
+              \ metrics (got '${REMAINING:-empty}')\"; exit 1 ;;\nesac\nDAYS_LEFT=$((\
+              \ REMAINING * 129600 / 86400 ))\necho \"=== KES Status: $DEPLOY ===\"\
+              \necho \"Current KES Period: $CURRENT\"\necho \"Expiry KES Period: \
+              \ $EXPIRY\"\necho \"Remaining Periods:  $REMAINING\"\necho \"Approx\
+              \ Days Left:   $DAYS_LEFT\"\necho \"==========================\"\nif\
+              \ [ -z \"$REMAINING\" ]; then\n  echo \"CRITICAL: Could not read KES\
+              \ metrics!\"\n  exit 1\nfi\nif [ \"$REMAINING\" -le \"$KES_WARN_THRESHOLD\"\
+              \ ]; then\n  echo \"WARNING: KES key expires in $REMAINING periods (~${DAYS_LEFT}\
+              \ days)! ROTATE NOW!\"\n  exit 1\nfi\necho \"OK: KES key healthy with\
+              \ $REMAINING periods (~${DAYS_LEFT} days) remaining\"\n"
+            image: bitnami/kubectl:latest
+            imagePullPolicy: Always
+            name: kes-monitor
+            resources: {}
+            terminationMessagePath: /dev/termination-log
+            terminationMessagePolicy: File
+          dnsPolicy: ClusterFirst
+          restartPolicy: OnFailure
+          schedulerName: default-scheduler
+          securityContext: {}
+          serviceAccount: cardano-volcy-selfheal
+          serviceAccountName: cardano-volcy-selfheal
+          terminationGracePeriodSeconds: 30
+  schedule: 0 6 * * *
+  successfulJobsHistoryLimit: 3
+  suspend: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  labels:
+    app: cardano-volcy
+    component: key-audit
+  name: cardano-volcy-key-audit
+  namespace: cardano-volcy
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata: {}
+    spec:
+      activeDeadlineSeconds: 180
+      backoffLimit: 0
+      template:
+        metadata: {}
+        spec:
+          containers:
+          - command:
+            - /bin/bash
+            - -c
+            - "set -uo pipefail\nPRIV=/opt/cardano/cnode/priv\nPOD=$(kubectl get pods\
+              \ -n \"$NS\" -l app=\"$DEPLOY\" -o jsonpath='{.items[0].metadata.name}'\
+              \ 2>/dev/null)\nif [ -z \"$POD\" ]; then echo \"ERROR: no BP pod in\
+              \ $NS\"; exit 1; fi\n\n# Plaintext sensitive keys = any *.skey that\
+              \ is NOT a hot key.\n# Hot keys (kes/hot/vrf.skey) must stay plaintext;\
+              \ *.skey.gpg is fine.\nPLAIN=$(kubectl exec -n \"$NS\" \"$POD\" -- sh\
+              \ -c \\\n  \"find $PRIV -type f -name '*.skey' ! -name 'kes.skey' !\
+              \ -name 'hot.skey' ! -name 'vrf.skey' 2>/dev/null\" \\\n  2>/dev/null\
+              \ | sort)\nCOUNT=$(printf '%s\\n' \"$PLAIN\" | grep -c . || true)\n\n\
+              echo \"=== BP key audit: $DEPLOY (pool=$POOL) ===\"\necho \"plaintext\
+              \ sensitive keys: $COUNT\"\nprintf '%s\\n' \"$PLAIN\"\n\nif [ \"${COUNT:-0}\"\
+              \ -eq 0 ]; then\n  echo \"OK: only hot keys plaintext\"\n  exit 0\n\
+              fi\n\n# Build a Discord message (trim to first 25 paths, stay < 2000\
+              \ chars).\nLIST=$(printf '%s\\n' \"$PLAIN\" | sed \"s#${PRIV}/##\" |\
+              \ head -25 | sed 's/^/> /')\nMSG=\"\U0001F534 **BP key audit: ${DEPLOY}\
+              \ (${POOL})**\\nFound **${COUNT}** sensitive key(s) in PLAINTEXT on\
+              \ a hot block producer.\\nRe-encrypt in CNTools (Wallet/Pool \u2192\
+              \ Encrypt) or air-gap.\\n${LIST}\"\nif [ -n \"${DISCORD_WEBHOOK:-}\"\
+              \ ]; then\n  PAYLOAD=$(printf '{\"content\":\"%s\"}' \"$(printf '%b'\
+              \ \"$MSG\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g' | sed ':a;N;$!ba;s/\\\
+              n/\\\\n/g')\")\n  curl -sf -H 'Content-Type: application/json' -d \"\
+              $PAYLOAD\" \"$DISCORD_WEBHOOK\" >/dev/null \\\n    && echo \"Discord\
+              \ alert sent\" || echo \"WARN: Discord post failed\"\nfi\nexit 1\n"
+            env:
+            - name: NS
+              value: cardano-volcy
+            - name: DEPLOY
+              value: cardano-volcy
+            - name: POOL
+              value: volcy
+            - name: DISCORD_WEBHOOK
+              valueFrom:
+                secretKeyRef:
+                  key: webhook
+                  name: bp-key-audit-discord
+            image: bitnami/kubectl:latest
+            imagePullPolicy: Always
+            name: key-audit
+            resources: {}
+            terminationMessagePath: /dev/termination-log
+            terminationMessagePolicy: File
+          dnsPolicy: ClusterFirst
+          restartPolicy: Never
+          schedulerName: default-scheduler
+          securityContext: {}
+          serviceAccount: cardano-volcy-selfheal
+          serviceAccountName: cardano-volcy-selfheal
+          terminationGracePeriodSeconds: 30
+  schedule: 30 6 * * *
+  successfulJobsHistoryLimit: 3
+  suspend: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cardano-volcy-mithril-keeper
+  namespace: cardano-volcy
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    metadata: {}
+    spec:
+      activeDeadlineSeconds: 240
+      template:
+        metadata: {}
+        spec:
+          containers:
+          - command:
+            - /bin/bash
+            - -c
+            - "set -e\nPOD=$(kubectl get pods -n cardano-volcy -l app=cardano-volcy\
+              \ --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}'\
+              \ 2>/dev/null)\nif [[ -z \"$POD\" ]]; then\n  echo \"No running pod\
+              \ for cardano-volcy\"\n  exit 0\nfi\nif ! kubectl exec -n cardano-volcy\
+              \ \"$POD\" -- test -S /opt/cardano/cnode/sockets/node.socket; then\n\
+              \  echo \"Node socket not ready yet in $POD\"\n  exit 0\nfi\n# autostart.sh\
+              \ is idempotent: checks signer version, Squid proxy failover, starts\
+              \ signer if down\nkubectl exec -n cardano-volcy \"$POD\" -- bash /opt/cardano/cnode/mithril/autostart.sh\
+              \ start\n"
+            image: bitnami/kubectl:latest
+            imagePullPolicy: Always
+            name: mithril-keeper
+            resources: {}
+            terminationMessagePath: /dev/termination-log
+            terminationMessagePolicy: File
+          dnsPolicy: ClusterFirst
+          restartPolicy: Never
+          schedulerName: default-scheduler
+          securityContext: {}
+          serviceAccount: cardano-volcy-mithril-keeper
+          serviceAccountName: cardano-volcy-mithril-keeper
+          terminationGracePeriodSeconds: 30
+  schedule: '*/5 * * * *'
+  successfulJobsHistoryLimit: 3
+  suspend: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cardano-volcy-selfheal
+  namespace: cardano-volcy
+spec:
+  concurrencyPolicy: Allow
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    metadata: {}
+    spec:
+      template:
+        metadata: {}
+        spec:
+          containers:
+          - command:
+            - /bin/bash
+            - -c
+            - "DEPLOY=\"cardano-volcy\"\nNS=\"cardano-volcy\"\nMIN_AGE=86400\nPROM_PORT=12798\n\
+              POD=$(kubectl get pods -n $NS -l app=$DEPLOY -o jsonpath='{.items[0].metadata.name}'\
+              \ 2>/dev/null)\nif [ -z \"$POD\" ]; then\n  echo \"No pod found, restarting\
+              \ deployment\"\n  kubectl rollout restart deployment/$DEPLOY -n $NS\n\
+              \  exit 0\nfi\nSTART=$(kubectl get pod -n $NS $POD -o jsonpath='{.status.startTime}'\
+              \ 2>/dev/null)\nif [ -n \"$START\" ]; then\n  START_EPOCH=$(date -d\
+              \ \"$START\" +%s 2>/dev/null)\n  NOW_EPOCH=$(date +%s)\n  AGE=$(( NOW_EPOCH\
+              \ - START_EPOCH ))\n  if [ \"$AGE\" -lt \"$MIN_AGE\" ]; then\n    echo\
+              \ \"Pod age ${AGE}s < MIN_AGE ${MIN_AGE}s, skipping (may still be syncing)\"\
+              \n    exit 0\n  fi\nfi\nSYNC=$(kubectl exec -n $NS $POD -- curl -s localhost:${PROM_PORT}/metrics\
+              \ 2>/dev/null | grep 'cardano_node_metrics_density_real' | awk '{print\
+              \ $2}')\nif [ -z \"$SYNC\" ] || [ \"$SYNC\" == \"0\" ]; then\n  echo\
+              \ \"Node not responding or stuck (density=${SYNC:-null}), age=${AGE}s,\
+              \ restarting\"\n  kubectl rollout restart deployment/$DEPLOY -n $NS\n\
+              else\n  echo \"Node healthy: density=$SYNC age=${AGE}s\"\nfi\n"
+            image: bitnami/kubectl:latest
+            imagePullPolicy: Always
+            name: selfheal
+            resources: {}
+            terminationMessagePath: /dev/termination-log
+            terminationMessagePolicy: File
+          dnsPolicy: ClusterFirst
+          restartPolicy: OnFailure
+          schedulerName: default-scheduler
+          securityContext: {}
+          serviceAccount: cardano-volcy-selfheal
+          serviceAccountName: cardano-volcy-selfheal
+          terminationGracePeriodSeconds: 30
+  schedule: '*/5 * * * *'
+  successfulJobsHistoryLimit: 1
+  suspend: false

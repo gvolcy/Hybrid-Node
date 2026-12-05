@@ -1,0 +1,303 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "Deployment",
+  "metadata": {
+    "labels": {
+      "app": "cardano-volcy",
+      "network": "mainnet",
+      "pool": "VOLCY"
+    },
+    "name": "cardano-volcy",
+    "namespace": "cardano-volcy"
+  },
+  "spec": {
+    "progressDeadlineSeconds": 600,
+    "replicas": 1,
+    "revisionHistoryLimit": 10,
+    "selector": {
+      "matchLabels": {
+        "app": "cardano-volcy"
+      }
+    },
+    "strategy": {
+      "type": "Recreate"
+    },
+    "template": {
+      "metadata": {
+        "annotations": {
+          "kubectl.kubernetes.io/restartedAt": "2026-10-27T19:06:48Z"
+        },
+        "labels": {
+          "app": "cardano-volcy",
+          "network": "mainnet",
+          "pool": "VOLCY"
+        }
+      },
+      "spec": {
+        "containers": [
+          {
+            "env": [
+              {
+                "name": "NETWORK",
+                "value": "mainnet"
+              },
+              {
+                "name": "CPU_CORES",
+                "value": "10"
+              },
+              {
+                "name": "UPDATE_CHECK",
+                "value": "N"
+              },
+              {
+                "name": "CNODE_PORT",
+                "value": "8780"
+              },
+              {
+                "name": "POOL_NAME",
+                "value": "volcy"
+              },
+              {
+                "name": "POOL_DIR",
+                "value": "/opt/cardano/cnode/priv/pool/volcy"
+              },
+              {
+                "name": "POOL_ID",
+                "value": "e3f8a83cefed03fe4ebdc4f50f3cdd880a7c2fd0b2ce7ff9da9cdce2"
+              },
+              {
+                "name": "POOL_TICKER",
+                "value": "VOLCY"
+              },
+              {
+                "name": "PT_API_KEY",
+                "value": "CHANGE_ME"
+              },
+              {
+                "name": "CARDANO_BLOCK_PRODUCER",
+                "value": "true"
+              },
+              {
+                "name": "MITHRIL_SIGNER_ENABLED",
+                "value": "Y"
+              },
+              {
+                "name": "CNCLI_ENABLED",
+                "value": "Y"
+              },
+              {
+                "name": "EKG_HOST",
+                "value": "0.0.0.0"
+              },
+              {
+                "name": "PROMETHEUS_HOST",
+                "value": "0.0.0.0"
+              },
+              {
+                "name": "PROMETHEUS_PORT",
+                "value": "12798"
+              },
+              {
+                "name": "TOPOLOGY",
+                "value": "/opt/cardano/cnode/files/topology-custom/topology.json"
+              },
+              {
+                "name": "RTS_OPTS",
+                "value": "-N10 -I0 -A64m -qg -qb --disable-delayed-os-memory-return"
+              }
+            ],
+            "image": "ghcr.io/gvolcy/hybrid-node:cardano-11.1.3",
+            "imagePullPolicy": "Always",
+            "lifecycle": {
+              "preStop": {
+                "exec": {
+                  "command": [
+                    "/bin/bash",
+                    "-c",
+                    "killall -s SIGINT cardano-node; echo Sent SIGINT, waiting for clean shutdown...; for i in $(seq 1 280); do [ -f /opt/cardano/cnode/db/clean ] && echo Clean shutdown confirmed && exit 0; sleep 1; done; echo Timeout waiting for clean shutdown"
+                  ]
+                }
+              }
+            },
+            "livenessProbe": {
+              "failureThreshold": 20,
+              "initialDelaySeconds": 60,
+              "periodSeconds": 30,
+              "successThreshold": 1,
+              "tcpSocket": {
+                "port": "cardano"
+              },
+              "timeoutSeconds": 5
+            },
+            "name": "cardano-node",
+            "ports": [
+              {
+                "containerPort": 8780,
+                "hostPort": 8780,
+                "name": "cardano",
+                "protocol": "TCP"
+              },
+              {
+                "containerPort": 12798,
+                "name": "prometheus",
+                "protocol": "TCP"
+              },
+              {
+                "containerPort": 12808,
+                "name": "ekg",
+                "protocol": "TCP"
+              },
+              {
+                "containerPort": 9090,
+                "name": "mithril",
+                "protocol": "TCP"
+              }
+            ],
+            "readinessProbe": {
+              "failureThreshold": 10,
+              "initialDelaySeconds": 60,
+              "periodSeconds": 10,
+              "successThreshold": 1,
+              "tcpSocket": {
+                "port": "cardano"
+              },
+              "timeoutSeconds": 5
+            },
+            "resources": {
+              "limits": {
+                "cpu": "12",
+                "memory": "28Gi"
+              },
+              "requests": {
+                "cpu": "6",
+                "memory": "18Gi"
+              }
+            },
+            "startupProbe": {
+              "failureThreshold": 2880,
+              "initialDelaySeconds": 120,
+              "periodSeconds": 30,
+              "successThreshold": 1,
+              "tcpSocket": {
+                "port": "cardano"
+              },
+              "timeoutSeconds": 5
+            },
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File",
+            "volumeMounts": [
+              {
+                "mountPath": "/opt/cardano/cnode/db",
+                "name": "db"
+              },
+              {
+                "mountPath": "/opt/cardano/cnode/priv",
+                "name": "priv"
+              },
+              {
+                "mountPath": "/opt/cardano/cnode/mithril",
+                "name": "mithril"
+              },
+              {
+                "mountPath": "/opt/cardano/cnode/scripts",
+                "name": "scripts"
+              },
+              {
+                "mountPath": "/opt/cardano/cnode/logs",
+                "name": "logs"
+              },
+              {
+                "mountPath": "/opt/cardano/cnode/sockets",
+                "name": "sockets"
+              },
+              {
+                "mountPath": "/opt/cardano/cnode/guild-db",
+                "name": "guild-db"
+              },
+              {
+                "mountPath": "/opt/cardano/cnode/files/topology-custom",
+                "name": "files"
+              }
+            ]
+          }
+        ],
+        "dnsPolicy": "ClusterFirst",
+        "hostname": "cardano-volcy",
+        "imagePullSecrets": [
+          {
+            "name": "ghcr-creds"
+          }
+        ],
+        "restartPolicy": "Always",
+        "schedulerName": "default-scheduler",
+        "securityContext": {},
+        "terminationGracePeriodSeconds": 60,
+        "tolerations": [
+          {
+            "effect": "NoSchedule",
+            "key": "node.kubernetes.io/disk-pressure",
+            "operator": "Exists"
+          }
+        ],
+        "volumes": [
+          {
+            "hostPath": {
+              "path": "/home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/db",
+              "type": "DirectoryOrCreate"
+            },
+            "name": "db"
+          },
+          {
+            "hostPath": {
+              "path": "/home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/priv",
+              "type": "Directory"
+            },
+            "name": "priv"
+          },
+          {
+            "hostPath": {
+              "path": "/home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/mithril",
+              "type": "DirectoryOrCreate"
+            },
+            "name": "mithril"
+          },
+          {
+            "hostPath": {
+              "path": "/home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/scripts",
+              "type": "DirectoryOrCreate"
+            },
+            "name": "scripts"
+          },
+          {
+            "hostPath": {
+              "path": "/home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/logs",
+              "type": "DirectoryOrCreate"
+            },
+            "name": "logs"
+          },
+          {
+            "hostPath": {
+              "path": "/home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/sockets",
+              "type": "DirectoryOrCreate"
+            },
+            "name": "sockets"
+          },
+          {
+            "hostPath": {
+              "path": "/home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/guild-db",
+              "type": "DirectoryOrCreate"
+            },
+            "name": "guild-db"
+          },
+          {
+            "hostPath": {
+              "path": "/home/mvolcy/blockchain-nodes/cardano/mainnet-docker/cmainnet-bp/files",
+              "type": "Directory"
+            },
+            "name": "files"
+          }
+        ]
+      }
+    }
+  }
+}

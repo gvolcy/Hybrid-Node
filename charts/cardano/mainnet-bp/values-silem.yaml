@@ -1,0 +1,87 @@
+# Mainnet BP - SILEM pool (cardano-silem)
+# Mirrors live k3s deploy on main1. HostPaths keep legacy haiti-bp dirs.
+# Apply:
+#   helm upgrade --install cardano-silem . -n cardano-silem -f values-silem.yaml
+namespace: cardano-silem
+network: mainnet
+replicaCount: 1
+
+bp:
+  name: cardano-silem
+  port: 8770
+  metricsPort: 12798
+  ekgPort: 12809
+  mithrilPort: 9091
+  pool: silem
+  poolTicker: SILEM
+  poolId: 20b2a92b6a3eb8acb2700dedd1478431df471868280132a573856362
+
+image:
+  repository: ghcr.io/gvolcy/hybrid-node
+  tag: "cardano-11.1.3"
+  pullPolicy: IfNotPresent
+  pullSecrets:
+    - name: ghcr-creds
+
+resources:
+  requests:
+    cpu: "4"
+    memory: "16Gi"
+  limits:
+    cpu: "8"
+    memory: "24Gi"
+
+features:
+  cpuCores: "4"
+  mithrilSigner: true
+  cncli: true
+  rtsOpts: "-N4 -I0 -A64m -qg -qb --disable-delayed-os-memory-return"
+  topology: "/opt/cardano/cnode/files/topology-custom/topology.json"
+
+probes:
+  liveness:
+    initialDelaySeconds: 60
+    periodSeconds: 30
+    failureThreshold: 20
+  readiness:
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    failureThreshold: 10
+
+storage:
+  # Legacy hostPath dirs (renamed k8s ns; disk layout unchanged)
+  dbPath: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/haiti-bp/db
+  privPath: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/haiti-bp/priv
+  mithrilPath: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/haiti-bp/mithril
+  scriptsPath: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/haiti-bp/scripts
+  logsPath: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/haiti-bp/logs
+  socketsPath: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/haiti-bp/sockets
+  guildDbPath: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/haiti-bp/guild-db
+  filesPath: /home/mvolcy/blockchain-nodes/cardano/mainnet-docker/haiti-bp/files
+
+relays:
+  - address: relaynode1.volcyada.com
+    port: 3002
+    description: Main4 Relay - mainnet1
+  - address: relaynode2.volcyada.com
+    port: 3003
+    description: Main3 Relay - mainnet2
+  - address: relaynode3.volcyada.com
+    port: 3007
+    description: Main5 Relay - mainnet3
+  - address: 100.110.37.42
+    port: 3002
+    description: Main4 Tailscale
+  - address: 100.103.135.9
+    port: 3003
+    description: Main3 Tailscale
+  - address: 100.125.176.60
+    port: 3007
+    description: Main5 Tailscale
+
+tolerations:
+  - key: "node.kubernetes.io/disk-pressure"
+    operator: "Exists"
+    effect: "NoSchedule"
+
+terminationGracePeriodSeconds: 300
