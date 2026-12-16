@@ -11,7 +11,9 @@
 #
 # Issue #890 (LeiosCert replay): a fresh sync gets poisoned; RECOVER by seeding
 # the db from the healthy relay:  chains/leios/bin/leios-bp-seed-from-relay leios-silem
-# At 100%: chains/leios/bin/leios-bp-enable-forging leios-silem  (SIGHUP, no restart)
+# At 100%: forging auto-arms via SIGHUP (entrypoint AUTO_ENABLE_FORGING + host
+# cron scripts/health/bp-auto-enable-forging.sh). Manual still works:
+#   chains/leios/bin/leios-bp-enable-forging leios-silem
 # ============================================================================
 ---
 apiVersion: v1
@@ -78,6 +80,8 @@ spec:
             - name: USE_LEDGER_AFTER_SLOT
               value: "1000"
             - name: START_AS_NON_PRODUCING
+              value: "true"
+            - name: AUTO_ENABLE_FORGING
               value: "true"
             - name: MITHRIL_DOWNLOAD
               value: "N"

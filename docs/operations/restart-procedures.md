@@ -59,6 +59,12 @@ When restarting the entire fleet:
 2. **Wait for sync** — verify each relay is synced before starting the next
 3. **BP last** (main1) — only after at least 2 relays are synced
 
+Leios / Dijkstra BPs use `START_AS_NON_PRODUCING=true`. After a restart they stay
+non-forging until tip ~100%, then forging is re-armed automatically by SIGHUP
+(`scripts/health/bp-auto-enable-forging.sh` cron on main1/main2; also
+`AUTO_ENABLE_FORGING` in `platform/bin/entrypoint.sh` once that image is rolled).
+Do not `kubectl set env` on a live BP unless you intend a Recreate restart.
+
 ```bash
 # Verify before moving to next
 scripts/health/check-sync.sh cardano-relay
