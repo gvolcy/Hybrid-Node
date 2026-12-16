@@ -239,7 +239,7 @@ Only a **continuously-online** node (a relay) holds recent snapshots past the po
 
 **Manifest hardening** (in `k3s/main2/*.yaml`):
 
-- `START_AS_NON_PRODUCING=true` — dynamic forging toggle via SIGHUP
+- `START_AS_NON_PRODUCING=true` — start non-producing; forging auto-arms at tip ~100% via SIGHUP (`AUTO_ENABLE_FORGING` + host cron `bp-auto-enable-forging`)
 - **No livenessProbe** — mid-sync healthcheck restarts caused crash loops
 - Generous `startupProbe` + relaxed `readinessProbe` (readiness does not kill pods)
 

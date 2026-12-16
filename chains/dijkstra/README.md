@@ -32,8 +32,11 @@ Book config is a cardano-config **envelope** (`Version` / `MinNodeVersion` / `Co
 ## Ops
 
 1. Relays first, then BPs. Do not restart BPs around leader slots.
-2. Set `NETWORK=dijkstra`, `START_AS_NON_PRODUCING=true` on BPs.
-3. After 100% sync, `kill -HUP` the **cardano-node** pid (not pid 1) to enable forging.
+2. Set `NETWORK=dijkstra`, `START_AS_NON_PRODUCING=true` on BPs (safe while catching up).
+3. Forging re-arms automatically at tip ~100% via SIGHUP:
+   - in-image: `AUTO_ENABLE_FORGING=true` (default when non-producing) in `platform/bin/entrypoint.sh`
+   - host cron on main1: `/usr/local/bin/bp-auto-enable-forging` (`scripts/health/bp-auto-enable-forging.sh`)
+   Manual still works: `kill -HUP` the **cardano-node** pid (not pid 1).
 4. First boot on 11.2.0 may log `InvalidSnapshot` / ShelleyLedgerState size mismatch and replay ledger snapshots — expected; tip should catch up without a DB wipe.
 
 ## Hosts (VOLCY / SILEM)
