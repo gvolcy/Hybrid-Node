@@ -338,16 +338,15 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
-  # Leios is a PROTOTYPE built from cardano-node's `leios-prototype` branch
-  # (from-source Haskell compile). Build args come from chains/leios/versions.env
-  # so that file stays the single source of truth. GHA layer cache keeps repeat
-  # builds fast; only dependency-changing builds pay the full ~1-2h cost.
-  # Skipped on pull_request to avoid multi-hour source builds on every PR.
+  # Leios weekly RC: thin overlay of the official ouroboros-leios linux-amd64
+  # tarball onto the prior Hybrid-Node Leios image (Guild + entrypoint kept).
+  # Pins live in chains/leios/versions.env. From-source Dockerfile.leios remains
+  # for cases with no release binary. Skipped on pull_request.
   # ---------------------------------------------------------------------------
   leios:
     name: Build leios
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
@@ -375,33 +374,46 @@ jobs:
         id: leios
         run: |
           set -a; . chains/leios/versions.env; set +a
-          # NODE_VERSION_LABEL is like "11.1.0-leios-prototype"; tag uses "11.1.0"
           VERSION="${NODE_VERSION_LABEL%%-*}"
           {
             echo "node_build_ref=${NODE_BUILD_REF}"
-            echo "cli_version=${CLI_VERSION}"
-            echo "ghc_version=${GHC_VERSION}"
-            echo "cabal_version=${CABAL_VERSION}"
-            echo "haskell_image_tag=${HASKELL_IMAGE_TAG}"
-            echo "g_account=${G_ACCOUNT}"
-            echo "guild_repo=${GUILD_REPO}"
-            echo "guild_deploy_branch=${GUILD_DEPLOY_BRANCH}"
             echo "leios_release_tag=${LEIOS_RELEASE_TAG}"
-            echo "image_tag=leios-${VERSION}"
+            echo "image_tag=${IMAGE_TAG:-leios-${LEIOS_RELEASE_TAG}}"
             echo "release_image_tag=leios-${LEIOS_RELEASE_TAG}"
+            echo "base_image=${REGISTRY}/${IMAGE_NAME}:${BASE_IMAGE_TAG}"
+            echo "version_label=${NODE_VERSION_LABEL}"
           } >> "$GITHUB_OUTPUT"
 
           {
-            echo "### Build: leios"
+            echo "### Build: leios (bin overlay)"
             echo "| Parameter | Value |"
             echo "|-----------|-------|"
             echo "| IOG release tag | ${LEIOS_RELEASE_TAG} |"
             echo "| Node build ref | ${NODE_BUILD_REF} |"
             echo "| Version label | ${NODE_VERSION_LABEL} |"
-            echo "| Guild branch | ${G_ACCOUNT}/${GUILD_REPO}@${GUILD_DEPLOY_BRANCH} |"
-            echo "| Haskell image | ${HASKELL_IMAGE_TAG} |"
-            echo "| Image tags | leios-${VERSION}, leios-${LEIOS_RELEASE_TAG} |"
+            echo "| Base image | ${BASE_IMAGE_TAG} |"
+            echo "| Image tags | ${IMAGE_TAG:-leios-${LEIOS_RELEASE_TAG}}, leios-${LEIOS_RELEASE_TAG} |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download official Leios node/cli binaries
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.leios.outputs.leios_release_tag }}"
+          EXPECTED_REV="${{ steps.leios.outputs.node_build_ref }}"
+          ASSET="cardano-node-leios-x86_64-linux.tar.gz"
+          URL="https://github.com/input-output-hk/ouroboros-leios/releases/download/${TAG}/${ASSET}"
+          curl -fsSL -o node.tar.gz "$URL"
+          mkdir -p bin extract
+          tar -xzf node.tar.gz -C extract --no-same-owner
+          cp extract/bin/cardano-node extract/bin/cardano-cli bin/
+          chmod 755 bin/cardano-node bin/cardano-cli
+          GOT_REV="$(./bin/cardano-node version | awk '/git rev/{print $NF}')"
+          echo "node reports: $(./bin/cardano-node version | tr '\n' ' ')"
+          echo "cli reports:  $(./bin/cardano-cli version | tr '\n' ' ')"
+          if [[ "$GOT_REV" != "$EXPECTED_REV" ]]; then
+            echo "::error::git rev mismatch: expected ${EXPECTED_REV}, got ${GOT_REV}"
+            exit 1
+          fi
 
       - name: Extract metadata
         id: meta
@@ -418,22 +430,15 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: platform/docker/Dockerfile.leios
+          file: platform/docker/Dockerfile.leios-bin-overlay
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            NODE_BUILD_REF=${{ steps.leios.outputs.node_build_ref }}
-            CLI_VERSION=${{ steps.leios.outputs.cli_version }}
-            GHC_VERSION=${{ steps.leios.outputs.ghc_version }}
-            CABAL_VERSION=${{ steps.leios.outputs.cabal_version }}
-            HASKELL_IMAGE_TAG=${{ steps.leios.outputs.haskell_image_tag }}
-            G_ACCOUNT=${{ steps.leios.outputs.g_account }}
-            GUILD_REPO=${{ steps.leios.outputs.guild_repo }}
-            GUILD_DEPLOY_BRANCH=${{ steps.leios.outputs.guild_deploy_branch }}
-          cache-from: type=gha,scope=leios
-          cache-to: type=gha,mode=max,scope=leios
+            BASE_IMAGE=${{ steps.leios.outputs.base_image }}
+          cache-from: type=gha,scope=leios-overlay
+          cache-to: type=gha,mode=max,scope=leios-overlay
 
       - name: Summary
         run: |
