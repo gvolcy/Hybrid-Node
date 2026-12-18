@@ -82,10 +82,11 @@ RUN echo "Building cardano-node (${NODE_BUILD_REF}) for Leios..." && \
     echo "  flags: -external-libsodium-vrf" >> cabal.project.local && \
     retry cabal update && \
     retry cabal build --only-dependencies cardano-node cardano-cli && \
-    cabal build cardano-node cardano-cli && \
+    cabal build cardano-node:exe:cardano-node cardano-cli:exe:cardano-cli && \
     mkdir -p /build/bin && \
-    cp "$(cabal list-bin cardano-node)" /build/bin/ && \
-    cp "$(cabal list-bin cardano-cli)"  /build/bin/ && \
+    # cardano-cli 11.8+ ships extra exes (e.g. cardano-cli-test-stdout); pin the real ones.
+    cp "$(cabal list-bin cardano-node:exe:cardano-node)" /build/bin/cardano-node && \
+    cp "$(cabal list-bin cardano-cli:exe:cardano-cli)"  /build/bin/cardano-cli && \
     strip /build/bin/cardano-node /build/bin/cardano-cli
 
 # ============================================================================
