@@ -308,8 +308,11 @@ check_genesis_hashes() {
 # ----- Guild / gLiveView aliases for cardano-config envelopes (node 11.2+) -----
 # Guild env still reads flat .ConwayGenesisFile / .TraceOptions. Envelopes nest
 # those under Configuration.*; without top-level aliases gLiveView fails with
-# "Conway genesis file not found: .../null". The node uses cardano-config and
-# ignores these aliases when Version + Configuration are present.
+# "Conway genesis file not found: .../null".
+#
+# IMPORTANT (11.2.4+): do NOT inject null DijkstraGenesis* / Testing aliases.
+# cardano-config merges those top-level keys into Configuration.Testing and
+# rejects null Text fields ("expected String, but encountered Null").
 apply_guild_envelope_shim() {
     local main_config="${CONFIG_DIR}/config.json"
     if [ ! -f "${main_config}" ]; then
@@ -337,16 +340,27 @@ apply_guild_envelope_shim() {
             ShelleyGenesisHash: $p.ShelleyGenesisHash,
             ConwayGenesisFile: $p.ConwayGenesisFile,
             ConwayGenesisHash: $p.ConwayGenesisHash,
-            DijkstraGenesisFile: $t.DijkstraGenesisFile,
-            DijkstraGenesisHash: $t.DijkstraGenesisHash,
-            ExperimentalHardForksEnabled: $t.ExperimentalHardForksEnabled,
-            ExperimentalProtocolsEnabled: $n.ExperimentalProtocolsEnabled,
+            CheckpointsFile: $p.CheckpointsFile,
+            CheckpointsFileHash: $p.CheckpointsFileHash,
             ConsensusMode: $c.ConsensusMode,
             TraceOptions: $h.TraceOptions,
             TraceOptionForwarder: $h.TraceOptionForwarder,
             TraceOptionMetricsPrefix: $h.TraceOptionMetricsPrefix,
             TraceOptionResourceFrequency: $h.TraceOptionResourceFrequency
           }
+        | if ($t.DijkstraGenesisFile | type) == "string" then
+            . + {DijkstraGenesisFile: $t.DijkstraGenesisFile} else . end
+        | if ($t.DijkstraGenesisHash | type) == "string" then
+            . + {DijkstraGenesisHash: $t.DijkstraGenesisHash} else . end
+        | if ($t.ExperimentalHardForksEnabled | type) == "boolean" then
+            . + {ExperimentalHardForksEnabled: $t.ExperimentalHardForksEnabled} else . end
+        | if ($n.ExperimentalProtocolsEnabled | type) == "boolean" then
+            . + {ExperimentalProtocolsEnabled: $n.ExperimentalProtocolsEnabled} else . end
+        # Drop null Testing fields that break cardano-config Text parsers on 11.2.4+
+        | if .Configuration.Testing != null then
+            .Configuration.Testing |= with_entries(select(.value != null))
+          else . end
+        | with_entries(select(.value != null or (.key | startswith("$"))))
     ' "${main_config}" > "${main_config}.tmp" 2>/dev/null; then
         mv "${main_config}.tmp" "${main_config}"
     else
@@ -937,10 +951,11 @@ setup_network_configs() {
         fi
     fi
 
-    # Download checkpoints.json if referenced by config (10.6+ for mainnet/preview)
-    if jq -e '.CheckpointsFile' "${CONFIG_DIR}/config.json" >/dev/null 2>&1; then
-        local ckpt_file
-        ckpt_file=$(jq -r '.CheckpointsFile' "${CONFIG_DIR}/config.json")
+    # Download checkpoints.json if referenced by config (10.6+ / envelope Protocol)
+    local ckpt_file
+    ckpt_file=$(jq -r '.CheckpointsFile // .Configuration.Protocol.CheckpointsFile // empty' \
+        "${CONFIG_DIR}/config.json" 2>/dev/null)
+    if [ -n "${ckpt_file}" ] && [ "${ckpt_file}" != "null" ]; then
         log "Downloading ${ckpt_file} for ${NETWORK}..."
         fetch_config_file "${BASE_URL}/${ckpt_file}" "${CONFIG_DIR}/${ckpt_file}" "${ckpt_file}" false
     fi
