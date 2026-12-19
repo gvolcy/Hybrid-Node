@@ -1,0 +1,71 @@
+# Default values for mainnet-bp
+# NOTE: Override per pool via values-volcy.yaml / values-silem.yaml before deploying.
+# Live hostPaths keep legacy directory names (cmainnet-bp / haiti-bp) — no ImmDB move.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/gvolcy/hybrid-node
+  tag: "cardano-11.1.3"
+  pullPolicy: IfNotPresent
+  pullSecrets:
+    - name: ghcr-creds
+
+namespace: cardano-volcy
+
+bp:
+  name: cardano-volcy
+  port: 8780
+  metricsPort: 12798
+  ekgPort: 12808
+  mithrilPort: 9090
+  pool: volcy
+  poolTicker: VOLCY
+  poolId: ""
+
+network: mainnet
+
+resources:
+  requests:
+    cpu: "6"
+    memory: "18Gi"
+  limits:
+    cpu: "12"
+    memory: "28Gi"
+
+features:
+  cpuCores: "10"
+  mithrilSigner: true
+  cncli: true
+  rtsOpts: "-N10 -I0 -A64m -qg -qb --disable-delayed-os-memory-return"
+  topology: "/opt/cardano/cnode/files/topology-custom/topology.json"
+
+probes:
+  liveness:
+    initialDelaySeconds: 60
+    periodSeconds: 30
+    failureThreshold: 20
+  readiness:
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    failureThreshold: 10
+
+storage:
+  dbPath: ""
+  privPath: ""
+  mithrilPath: ""
+  scriptsPath: ""
+  logsPath: ""
+  socketsPath: ""
+  guildDbPath: ""
+  filesPath: ""
+
+relays: []
+
+nodeSelector: {}
+
+tolerations:
+  - key: "node.kubernetes.io/disk-pressure"
+    operator: "Exists"
+    effect: "NoSchedule"
+
+terminationGracePeriodSeconds: 300
