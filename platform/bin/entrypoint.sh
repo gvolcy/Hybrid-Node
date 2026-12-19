@@ -53,6 +53,9 @@ fi
 : "${CNCLI_ENABLED:=N}"
 : "${CARDANO_BLOCK_PRODUCER:=false}"
 : "${START_AS_NON_PRODUCING:=false}"
+# When START_AS_NON_PRODUCING=true, auto SIGHUP once tip ~100% so restarts re-arm
+# forging without a manual HUP. Set AUTO_ENABLE_FORGING=false to keep manual-only.
+: "${AUTO_ENABLE_FORGING:=}"
 : "${EKG_HOST:=0.0.0.0}"
 : "${EKG_PORT:=12788}"
 : "${PROMETHEUS_HOST:=0.0.0.0}"
@@ -1177,6 +1180,92 @@ start_mithril_signer() {
     ) &
 }
 
+# ----- Auto-arm forging after tip catch-up (BP + START_AS_NON_PRODUCING) -----
+# Restarts leave the node non-producing until SIGHUP. When AUTO_ENABLE_FORGING
+# is true (default whenever START_AS_NON_PRODUCING=true), wait for tip ~100%
+# then SIGHUP once if Forge_about_to_lead is still 0.
+start_auto_enable_forging() {
+    if [ "${NODE_MODE}" != "bp" ]; then
+        return
+    fi
+    if [ "${START_AS_NON_PRODUCING}" != "true" ]; then
+        return
+    fi
+    local auto="${AUTO_ENABLE_FORGING}"
+    if [ -z "${auto}" ]; then
+        auto="true"
+    fi
+    case "${auto}" in
+        true|TRUE|yes|YES|y|Y|1) ;;
+        *)
+            log "AUTO_ENABLE_FORGING=${auto}: manual SIGHUP required to arm forging"
+            return
+            ;;
+    esac
+
+    local node_pid="${1:-}"
+    if [ -z "${node_pid}" ]; then
+        warn "auto-enable forging: no node PID"
+        return
+    fi
+
+    log "AUTO_ENABLE_FORGING: will SIGHUP PID ${node_pid} once tip >= 99.9% and about_to_lead=0"
+    (
+        local net_flag
+        net_flag="$(get_network_flag)"
+        local prom_host="${PROMETHEUS_HOST}"
+        [ "${prom_host}" = "0.0.0.0" ] && prom_host="127.0.0.1"
+        local prom_url="http://${prom_host}:${PROMETHEUS_PORT}/metrics"
+        local i sync about
+        # ~3h at 15s; covers long catch-up after reboot without spinning forever
+        for i in $(seq 1 720); do
+            sleep 15
+            if ! kill -0 "${node_pid}" 2>/dev/null; then
+                exit 0
+            fi
+            [ -S "${CARDANO_NODE_SOCKET_PATH}" ] || continue
+            sync="$(timeout 8 cardano-cli query tip ${net_flag} --socket-path "${CARDANO_NODE_SOCKET_PATH}" 2>/dev/null \
+                | python3 -c 'import sys,json
+try:
+  print(json.load(sys.stdin).get("syncProgress","0"))
+except Exception:
+  print("0")' 2>/dev/null || echo 0)"
+            awk "BEGIN {exit !(${sync}+0 >= 99.9)}" 2>/dev/null || continue
+
+            about="$(curl -sf -m4 "${prom_url}" 2>/dev/null \
+                | awk '/^cardano_node_metrics_Forge_about_to_lead_counter /{print $2+0; found=1}
+                       END{if(!found) print 0}')"
+            if [ "${about:-0}" -gt 0 ]; then
+                log "AUTO_ENABLE_FORGING: already armed (about_to_lead=${about})"
+                exit 0
+            fi
+
+            if [ ! -f "${CNODE_HOME}/priv/pool/kes.skey" ] || \
+               [ ! -f "${CNODE_HOME}/priv/pool/vrf.skey" ] || \
+               [ ! -f "${CNODE_HOME}/priv/pool/op.cert" ]; then
+                # POOL_DIR may differ
+                if [ -n "${POOL_DIR:-}" ] && \
+                   [ -f "${POOL_DIR}/kes.skey" ] && [ -f "${POOL_DIR}/vrf.skey" ] && [ -f "${POOL_DIR}/op.cert" ]; then
+                    :
+                else
+                    warn "AUTO_ENABLE_FORGING: tip ${sync}% but hot keys missing — skip"
+                    exit 0
+                fi
+            fi
+
+            log "AUTO_ENABLE_FORGING: tip ${sync}% about_to_lead=0 — sending SIGHUP to ${node_pid}"
+            kill -HUP "${node_pid}" || warn "AUTO_ENABLE_FORGING: SIGHUP failed"
+            sleep 3
+            about="$(curl -sf -m4 "${prom_url}" 2>/dev/null \
+                | awk '/^cardano_node_metrics_Forge_about_to_lead_counter /{print $2+0; found=1}
+                       END{if(!found) print 0}')"
+            log "AUTO_ENABLE_FORGING: post-HUP about_to_lead=${about:-?}"
+            exit 0
+        done
+        warn "AUTO_ENABLE_FORGING: gave up waiting for tip 100% (still non-producing)"
+    ) &
+}
+
 # ----- Start CNCLI background processes (BP mode) -----
 start_cncli_processes() {
     if [ "${NODE_MODE}" != "bp" ]; then
@@ -1492,13 +1581,16 @@ eval "exec ${NODE_CMD}" &
 NODE_PID=$!
 log "cardano-node started (PID ${NODE_PID})"
 
-# 10. Start CNCLI background processes (BP mode)
+# 10. Auto-arm forging after tip catch-up (BP + START_AS_NON_PRODUCING)
+start_auto_enable_forging "${NODE_PID}"
+
+# 11. Start CNCLI background processes (BP mode)
 start_cncli_processes
 
-# 11. Start mithril-signer if enabled (BP mode)
+# 12. Start mithril-signer if enabled (BP mode)
 start_mithril_signer
 
-# 12. Wait for node process
+# 13. Wait for node process
 wait ${NODE_PID}
 EXIT_CODE=$?
 log "cardano-node exited with code ${EXIT_CODE}"

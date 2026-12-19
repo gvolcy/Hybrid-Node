@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# ============================================================================
+# leios-vote-summary — Leios vote stats for block producers running in k3s.
+#
+# Counts Voted / NotVoted / TooLate (w50+: Leios.Voting.*; pre-w50: LeiosVoted/...) from node-forge.jsonl
+# every 5 minutes, writes rolling 24h totals to leios-votes.state for gLiveView,
+# and appends per-slot rows to slots.csv for daily summaries.
+#
+# Usage (as root on the BP host):
+#   leios-vote-summary tick
+#   leios-vote-summary daily [YYYY-MM-DD]
+#   leios-vote-summary daily-auto
+# ============================================================================
+set -euo pipefail
+
+NODES="${LEIOS_BPS:-leios-volcy leios-silem}"
+DIR="${LEIOS_VOTE_DIR:-/var/log/leios-votes}"
+SLOTS="$DIR/slots.csv"
+DAILY="$DIR/daily.log"
+FORGE_LOG="${LEIOS_FORGE_LOG:-/data/leios/%s/data/logs/node-forge.jsonl}"
+STATE_PATH="${LEIOS_STATE_PATH:-/data/leios/%s/data/logs/leios-votes.state}"
+
+HDR="slot_utc,node,voted,not_voted,too_late,tip_not_announce,ann_late,superseded,not_on_cmte,body_unav,equivocated,not_accept,eb_invalid,no_ledger,txs_unav,not_added,unknown,other"
+
+mkdir -p "$DIR"
+if [ ! -f "$SLOTS" ]; then
+  echo "$HDR" > "$SLOTS"
+elif ! head -1 "$SLOTS" | grep -q ',ann_late,'; then
+  mv "$SLOTS" "${SLOTS}.bak-pre-v2-$(date -u +%Y%m%dT%H%M%SZ)"
+  echo "$HDR" > "$SLOTS"
+fi
+
+# Emit: LAST <ts>
+# then lines: <bucket> v n t tip ann sup cmte body eq nac ebi nledg txs nadd unk oth
+count_forge() {
+  local file="$1"
+  [ -f "$file" ] || return 0
+  grep -E '"kind":"(Leios)?(Voted|NotVoted|VoteTooLate)"' "$file" 2>/dev/null | awk '
+    match($0, /"at":"[0-9-]+T[0-9:]+/) {
+      ts = substr($0, RSTART + 6, 19)
+      b = sprintf("%s%02d", substr(ts, 1, 14), int(substr(ts, 15, 2) / 5) * 5)
+      if (/"kind":"(Leios)?Voted"/) {
+        v[b]++; seen[b]=1
+        if (ts > last) last = ts
+        next
+      }
+      if (/"kind":"(Leios)?VoteTooLate"/ || (/"kind":"NotVoted"/ && /"reason":"TooLate/)) {
+        t[b]++; n[b]++; seen[b]=1
+        next
+      }
+      n[b]++; seen[b]=1
+      if      ($0 ~ /TipDoesNotAnnounce|chainTipDoesNotAnnounce/) tip[b]++
+      else if ($0 ~ /AnnouncedLate|announcedLate/)               ann[b]++
+      else if ($0 ~ /Superseded|superseded/)                     sup[b]++
+      else if ($0 ~ /NotOnCommittee|NotSeated|not_seated/)       cmte[b]++
+      else if ($0 ~ /BodyUnavailable|BodyUnav/)                  body[b]++
+      else if ($0 ~ /[Ee]quivocat/)                              eq[b]++
+      else if ($0 ~ /NotAccept|Rejected/)                        nac[b]++
+      else if ($0 ~ /EbInvalid|InvalidEb|EBInvalid/)             ebi[b]++
+      else if ($0 ~ /NoLedger|LedgerUnavailable/)                nledg[b]++
+      else if ($0 ~ /TxsUnavailable|TxsUnav/)                    txs[b]++
+      else if ($0 ~ /NotAdded|NotInserted/)                      nadd[b]++
+      else if ($0 ~ /Unknown/)                                   unk[b]++
+      else                                                       oth[b]++
+    }
+    END {
+      print "LAST", last
+      for (b in seen)
+        printf "%s %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
+          b, v[b]+0, n[b]+0, t[b]+0, tip[b]+0, ann[b]+0, sup[b]+0,
+          cmte[b]+0, body[b]+0, eq[b]+0, nac[b]+0, ebi[b]+0,
+          nledg[b]+0, txs[b]+0, nadd[b]+0, unk[b]+0, oth[b]+0
+    }'
+}
+
+write_state_from_counts() {
+  local ns="$1" counts="$2" last_ts="$3" state since last_vote tmp
+  # shellcheck disable=SC2059
+  state=$(printf "$STATE_PATH" "$ns")
+  [ -d "$(dirname "$state")" ] || return 0
+  since=$(date -u -d "24 hours ago" +%Y-%m-%dT%H:%M)
+  # truncate minutes to 5-min bucket for compare
+  since=$(printf '%s%02d' "${since:0:14}" $(( 10#${since:14:2} / 5 * 5 )))
+  last_vote=0
+  [ -n "$last_ts" ] && last_vote=$(date -u -d "${last_ts}Z" +%s 2>/dev/null || echo 0)
+  if [ "${last_vote:-0}" -eq 0 ] && [ -f "$state" ]; then
+    last_vote=$(awk -F= '$1 == "last_vote" { print $2; exit }' "$state")
+  fi
+  [[ ${last_vote:-0} =~ ^[0-9]+$ ]] || last_vote=0
+  tmp=$(mktemp "$(dirname "$state")/.leios-votes.XXXXXX") || return 0
+  awk -v s="$since" -v lv="${last_vote:-0}" -v now="$(date -u +%s)" '
+    $1 == "LAST" { next }
+    $1 >= s {
+      k++; v+=$2; n+=$3; t+=$4; tip+=$5; ann+=$6; sup+=$7
+      cmte+=$8; body+=$9; eq+=$10; nac+=$11; ebi+=$12
+      nledg+=$13; txs+=$14; nadd+=$15; unk+=$16; oth+=$17
+    }
+    END {
+      cov = (k > 0) ? int(k * 100 / 288) : 0; if (cov > 100) cov = 100
+      printf "voted=%d\nnot_voted=%d\ntoo_late=%d\ntip_not_announce=%d\n", v, n, t, tip
+      printf "ann_late=%d\nsuperseded=%d\nnot_on_cmte=%d\nbody_unav=%d\n", ann, sup, cmte, body
+      printf "equivocated=%d\nnot_accept=%d\neb_invalid=%d\nno_ledger=%d\n", eq, nac, ebi, nledg
+      printf "txs_unav=%d\nnot_added=%d\nunknown=%d\nother=%d\n", txs, nadd, unk, oth
+      printf "coverage=%d\nlast_vote=%d\nupdated=%d\n", cov, lv, now
+    }' <<<"$counts" > "$tmp"
+  chmod 644 "$tmp"
+  mv "$tmp" "$state"
+}
+
+append_slots() {
+  local ns="$1" counts="$2" open_key
+  open_key=$(date -u +%Y-%m-%dT%H:%M)
+  open_key=$(printf '%s%02d' "${open_key:0:14}" $(( 10#${open_key:14:2} / 5 * 5 )))
+  # existing keys for this node (one pass)
+  local existing
+  existing=$(awk -F, -v n="$ns" 'NR>1 && $2==n { print $1 }' "$SLOTS")
+  awk -v ns="$ns" -v open="$open_key" -v ex="$existing" '
+    BEGIN {
+      n = split(ex, a, "\n")
+      for (i = 1; i <= n; i++) if (a[i] != "") seen[a[i]] = 1
+    }
+    $1 == "LAST" { next }
+    $1 >= open { next }  # skip open bucket
+    !($1 in seen) {
+      printf "%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+        $1, ns, $2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17
+    }
+  ' <<<"$counts" >> "$SLOTS"
+}
+
+tick_node() {
+  local ns="$1" forge counts last_ts
+  # shellcheck disable=SC2059
+  forge=$(printf "$FORGE_LOG" "$ns")
+  counts=$(count_forge "$forge")
+  [ -n "$counts" ] || { echo "$(date -u +%FT%TZ) $ns: no forge vote lines" >&2; return 0; }
+  last_ts=$(awk '$1 == "LAST" { print $2 }' <<<"$counts")
+  append_slots "$ns" "$counts"
+  write_state_from_counts "$ns" "$counts" "$last_ts"
+}
+
+pct() { if [ "$2" -gt 0 ]; then echo $(( ($1 * 100 + $2 / 2) / $2 )); else echo 0; fi; }
+
+summarise() {
+  local label="$1" day="$2" filter="$3"
+  local slots v n t tip ann sup cmte body eq nac ebi nledg txs nadd unk oth total cover
+  read -r slots v n t tip ann sup cmte body eq nac ebi nledg txs nadd unk oth < <(awk -F, -v d="$day" -v f="$filter" '
+    NR > 1 && index($1, d "T") == 1 && (f == "" || $2 == f) {
+      if (!($1 in s)) { s[$1]=1; k++ }
+      v+=$3; n+=$4; t+=$5; tip+=$6; ann+=$7; sup+=$8
+      cmte+=$9; body+=$10; eq+=$11; nac+=$12; ebi+=$13
+      nledg+=$14; txs+=$15; nadd+=$16; unk+=$17; oth+=$18
+    }
+    END { printf "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
+            k+0,v+0,n+0,t+0,tip+0,ann+0,sup+0,cmte+0,body+0,eq+0,nac+0,ebi+0,nledg+0,txs+0,nadd+0,unk+0,oth+0 }' "$SLOTS")
+  total=$(( v + n ))
+  cover=$(( slots * 100 / 288 ))
+  printf '%-30s %s\n' "Node:" "$label"
+  printf '%-30s %5d    (%d%% of day covered by event slots)\n' "Total vote events:" "$total" "$cover"
+  printf '%-30s %5d    (%3d%%)\n' "Voted:" "$v" "$(pct "$v" "$total")"
+  printf '%-30s %5d    (%3d%%)\n' "Not voted:" "$n" "$(pct "$n" "$total")"
+  printf '%-30s %5d\n' "  too late:" "$t"
+  printf '%-30s %5d\n' "  ann late:" "$ann"
+  printf '%-30s %5d\n' "  no tip ann:" "$tip"
+  printf '%-30s %5d\n' "  superseded:" "$sup"
+  printf '%-30s %5d\n' "  not on cmte:" "$cmte"
+  printf '%-30s %5d\n' "  other:" "$(( body+eq+nac+ebi+nledg+txs+nadd+unk+oth ))"
+}
+
+daily() {
+  local day="$1" line ns
+  line=$(printf '%*s' 56 '' | tr ' ' '=')
+  {
+    echo "$line"
+    echo "Leios vote summary  ${day} (UTC, 00:00 to 24:00)"
+    echo "$line"
+    for ns in $NODES; do summarise "$ns" "$day" "$ns"; echo; done
+    summarise "all BPs" "$day" ""
+    echo "$line"
+    echo
+  } | tee -a "$DAILY"
+}
+
+case "${1:-}" in
+  tick)
+    for ns in $NODES; do tick_node "$ns"; done ;;
+  daily)
+    daily "${2:-$(date -u -d yesterday +%F)}" ;;
+  daily-auto)
+    day=$(date -u -d yesterday +%F)
+    if ! grep -q "summary  ${day} " "$DAILY" 2>/dev/null; then
+      daily "$day" >/dev/null
+    fi ;;
+  *)
+    sed -n '2,16p' "$0"; exit 1 ;;
+esac
