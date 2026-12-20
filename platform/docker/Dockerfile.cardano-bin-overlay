@@ -2,13 +2,13 @@
 # Cardano image. Keeps Guild tooling + entrypoint; swaps the node/cli (and
 # optionally a newer entrypoint from the build context).
 #
-# Example (Dijkstra 11.2.1 via GHA Build chain=dijkstra):
+# Example (Dijkstra 11.2.4 via GHA Build chain=dijkstra):
 #   pins in chains/dijkstra/versions.env → IMAGE_TAG / BASE_IMAGE_TAG
 #   docker build -f platform/docker/Dockerfile.cardano-bin-overlay \
-#     --build-arg BASE_IMAGE=ghcr.io/gvolcy/hybrid-node:cardano-11.2.0-dijkstra \
-#     -t ghcr.io/gvolcy/hybrid-node:cardano-11.2.1-dijkstra .
+#     --build-arg BASE_IMAGE=ghcr.io/gvolcy/hybrid-node:cardano-11.2.1-dijkstra \
+#     -t ghcr.io/gvolcy/hybrid-node:cardano-11.2.4-dijkstra .
 
-ARG BASE_IMAGE=ghcr.io/gvolcy/hybrid-node:cardano-11.2.0-dijkstra
+ARG BASE_IMAGE=ghcr.io/gvolcy/hybrid-node:cardano-11.2.1-dijkstra
 FROM ${BASE_IMAGE}
 
 USER root
