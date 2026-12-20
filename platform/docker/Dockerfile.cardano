@@ -50,11 +50,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 # --- Mithril (IOG .deb packages from stable release) ---
-# Distribution 2630.1-hotfix — mithril-signer 1.1.9 (fixes 2630.0 chain fetch bug)
-ARG MITHRIL_RELEASE=2630.1-hotfix
-ARG MITHRIL_CLIENT_VERSION=0.13.20
-ARG MITHRIL_SIGNER_VERSION=1.1.9
-ARG MITHRIL_BUILD_HASH=3f6cb73
+# Distribution 2650.0 — mithril-signer 1.3.1; pair with DMQ 0.8.0.0
+ARG MITHRIL_RELEASE=2650.0
+ARG MITHRIL_CLIENT_VERSION=0.14.5
+ARG MITHRIL_SIGNER_VERSION=1.3.1
+ARG MITHRIL_BUILD_HASH=bf2724d
 
 RUN ARCH="${TARGETARCH}" && \
     echo "Installing mithril-client ${MITHRIL_CLIENT_VERSION} (${ARCH})..." && \
