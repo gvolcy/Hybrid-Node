@@ -248,14 +248,16 @@ spec:
                   DEPLOY="cardano-relay"
                   NS="cardano-relay"
                   MIN_AGE=86400
-                  PROM_PORT=12798
-                  POD=$(kubectl get pods -n $NS -l app=$DEPLOY -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+                  NODE_PORT=3001
+                  PROM_PORTS="12798"
+                  POD=$(kubectl get pods -n $NS -l app=$DEPLOY --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
                   if [ -z "$POD" ]; then
                     echo "No pod found, restarting deployment"
                     kubectl rollout restart deployment/$DEPLOY -n $NS
                     exit 0
                   fi
                   START=$(kubectl get pod -n $NS $POD -o jsonpath='{.status.startTime}' 2>/dev/null)
+                  AGE=unknown
                   if [ -n "$START" ]; then
                     START_EPOCH=$(date -d "$START" +%s 2>/dev/null)
                     NOW_EPOCH=$(date +%s)
@@ -265,10 +267,21 @@ spec:
                       exit 0
                     fi
                   fi
-                  SYNC=$(kubectl exec -n $NS $POD -- curl -s localhost:${PROM_PORT}/metrics 2>/dev/null | grep 'cardano_node_metrics_density_real' | awk '{print $2}')
-                  if [ -z "$SYNC" ] || [ "$SYNC" == "0" ]; then
-                    echo "Node not responding or stuck (density=${SYNC:-null}), age=${AGE}s, restarting"
-                    kubectl rollout restart deployment/$DEPLOY -n $NS
-                  else
-                    echo "Node healthy: density=$SYNC age=${AGE}s"
+                  # Set NODE_PORT to this relay's P2P port. hostNetwork relays share
+                  # the host netns, so also confirm NODE_PORT; 12798 can belong to a
+                  # co-located node.
+                  for P in $PROM_PORTS; do
+                    METRICS=$(kubectl exec -n $NS $POD -- curl -sS -m 5 localhost:${P}/metrics 2>/dev/null || true)
+                    SLOT=$(printf '%s\n' "$METRICS" | awk '/^cardano_node_metrics_slotNum_int / {print $2; exit}')
+                    DENSITY=$(printf '%s\n' "$METRICS" | awk '/^cardano_node_metrics_density_real / {print $2; exit}')
+                    if [ -n "$SLOT" ] && [ "$SLOT" != "0" ]; then
+                      echo "Node healthy: metrics_port=$P slot=$SLOT density=${DENSITY:-null} age=${AGE}s"
+                      exit 0
+                    fi
+                  done
+                  if kubectl exec -n $NS $POD -- ss -lnt 2>/dev/null | grep -q ":${NODE_PORT} "; then
+                    echo "Metrics unavailable but node port ${NODE_PORT} is serving, age=${AGE}s, skipping restart"
+                    exit 0
                   fi
+                  echo "Node not responding on metrics or port ${NODE_PORT}, age=${AGE}s, restarting"
+                  kubectl rollout restart deployment/$DEPLOY -n $NS

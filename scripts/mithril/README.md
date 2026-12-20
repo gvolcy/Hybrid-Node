@@ -7,7 +7,7 @@ Template scripts for Mithril signer and DMQ node deployment on Cardano nodes.
 ### `autostart-signer.sh`
 Basic Mithril signer autostart script (no DMQ). Used for nodes that only need standard Mithril signing.
 
-- Downloads stable Mithril signer binary (v2642.0 / 1.2.5) if not present
+- Downloads stable Mithril signer binary (v2650.0 / 1.3.1) if not present
 - Manages signer process lifecycle with PID file tracking
 - Requires `mithril.env` in the same directory for configuration
 
@@ -20,7 +20,7 @@ Mithril signer autostart with DMQ (Decentralized Message Queue) support.
 - Requires `DMQ_NODE_SOCKET_PATH` set in `mithril.env`
 
 ### `dmq-setup.sh`
-DMQ node v0.7.2.2 setup and autostart script.
+DMQ node v0.8.0.0 setup and autostart script.
 
 - Downloads DMQ node binary from IntersectMBO/dmq-node releases
 - Generates trace-dispatcher config and topology automatically
@@ -38,6 +38,6 @@ DMQ node v0.7.2.2 setup and autostart script.
 
 | Component       | Version  | Tag/Commit |
 |----------------|----------|------------|
-| Mithril Signer | 2642.0   | e85df3d (1.2.5) |
-| Mithril Relay  | 2642.0   | e85df3d (0.2.10) |
-| DMQ Node       | 0.7.2.2  | — |
+| Mithril Signer | 2650.0   | bf2724d (1.3.1) |
+| Mithril Relay  | 2650.0   | bf2724d (0.3.1) |
+| DMQ Node       | 0.8.0.0  | — |

@@ -19,8 +19,8 @@ PID_FILE="$MITHRIL_DIR/mithril-signer.pid"
 CARDANO_SOCKET="/opt/cardano/cnode/sockets/node.socket"
 
 # Stable signer version — update these when upgrading
-MITHRIL_TAG="e85df3d"
-MITHRIL_RELEASE="2642.0"
+MITHRIL_TAG="bf2724d"
+MITHRIL_RELEASE="2650.0"
 MITHRIL_URL="https://github.com/input-output-hk/mithril/releases/download/${MITHRIL_RELEASE}/mithril-${MITHRIL_RELEASE}-linux-x64.tar.gz"
 
 log() {

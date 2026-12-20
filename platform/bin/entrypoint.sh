@@ -370,6 +370,60 @@ apply_guild_envelope_shim() {
 }
 
 # ----- Customise Guild configs for monitoring access -----
+# Rewrite PrometheusSimple host/port in TraceOptions so 11.1+ nodes honor
+# PROMETHEUS_HOST / PROMETHEUS_PORT. Official configs hard-code 12798, which
+# collides when several hostNetwork/hostPort nodes share a machine.
+apply_prometheus_trace_endpoint() {
+    local main_config="${CONFIG_DIR}/config.json"
+    if [ ! -f "${main_config}" ]; then
+        return
+    fi
+    if ! jq -e '.. | strings | select(startswith("PrometheusSimple"))' "${main_config}" >/dev/null 2>&1; then
+        return
+    fi
+
+    local prom_host="${PROMETHEUS_HOST:-0.0.0.0}"
+    local prom_port="${PROMETHEUS_PORT:-12798}"
+    if jq --arg host "${prom_host}" --arg port "${prom_port}" '
+        def rewrite_backend:
+          if type == "string" and startswith("PrometheusSimple") then
+            (split(" ")) as $p
+            | if ($p | length) >= 4 then
+                ($p[0:2] + [$host, $port] | join(" "))
+              elif ($p | length) == 3 then
+                ($p[0:2] + [$port] | join(" "))
+              else
+                .
+              end
+          else
+            .
+          end;
+        def rewrite_trace:
+          if type == "object" then
+            with_entries(.value |= (if type == "object" and .backends then .backends |= map(rewrite_backend) else . end))
+          else
+            .
+          end;
+        (if .TraceOptions then .TraceOptions |= rewrite_trace else . end)
+        | (if .Configuration.TraceOptions then .Configuration.TraceOptions |= rewrite_trace else . end)
+        | (if .Configuration.HermodTracing.TraceOptions then .Configuration.HermodTracing.TraceOptions |= rewrite_trace else . end)
+      ' "${main_config}" > "${main_config}.tmp" 2>/dev/null; then
+        mv "${main_config}.tmp" "${main_config}"
+        log "PrometheusSimple bound to ${prom_host}:${prom_port}"
+    else
+        rm -f "${main_config}.tmp"
+        warn "Could not rewrite PrometheusSimple endpoint in ${main_config}"
+    fi
+
+    local env_file="${CNODE_HOME}/scripts/env"
+    if [ -f "${env_file}" ]; then
+        sed -i "s|^#PROM_HOST=.*|PROM_HOST=${prom_host}|" "${env_file}" 2>/dev/null || true
+        sed -i "s|^#PROM_PORT=.*|PROM_PORT=${prom_port}|" "${env_file}" 2>/dev/null || true
+        sed -i "s|^PROM_HOST=.*|PROM_HOST=${prom_host}|" "${env_file}" 2>/dev/null || true
+        sed -i "s|^PROM_PORT=.*|PROM_PORT=${prom_port}|" "${env_file}" 2>/dev/null || true
+    fi
+}
+
 customise_configs() {
     log "Customising config files for external access..."
 
@@ -596,6 +650,11 @@ customise_configs() {
             log "Set EKG_PORT=${ekg_port} in env file"
         fi
     fi
+
+    # Node 11.1+ official TraceOptions pin PrometheusSimple to 12798. Co-located
+    # relays use unique PROMETHEUS_PORT values and hostPorts, so rewrite the
+    # bind address after the envelope/legacy tracing choice above.
+    apply_prometheus_trace_endpoint
 
     # Enable CHATTR in CNTools if available
     if [ -f "${CNODE_HOME}/scripts/cntools.sh" ]; then
