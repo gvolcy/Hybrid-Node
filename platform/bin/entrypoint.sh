@@ -1172,8 +1172,9 @@ start_mithril_signer() {
         done
         log "  [mithril] Node socket ready ✓"
 
-        # Wait for node to be responsive
-        while ! timeout 10s cardano-cli query tip --socket-path "${CARDANO_NODE_SOCKET_PATH}" "${NETWORK_FLAG}" >/dev/null 2>&1; do
+        # Wait for node to be responsive. NETWORK_FLAG is two words on
+        # testnets ("--testnet-magic N"); expand it as separate argv entries.
+        while ! timeout 10s cardano-cli query tip --socket-path "${CARDANO_NODE_SOCKET_PATH}" "${NETWORK_CLI_ARGS[@]}" >/dev/null 2>&1; do
             sleep 15
         done
         log "  [mithril] Node responding to queries ✓"
@@ -1181,7 +1182,7 @@ start_mithril_signer() {
         # Wait for reasonable sync progress (>90%)
         while true; do
             local sync
-            sync=$(timeout 10s cardano-cli query tip --socket-path "${CARDANO_NODE_SOCKET_PATH}" "${NETWORK_FLAG}" 2>/dev/null | jq -r '.syncProgress // "0"' | sed 's/%//' || echo "0")
+            sync=$(timeout 10s cardano-cli query tip --socket-path "${CARDANO_NODE_SOCKET_PATH}" "${NETWORK_CLI_ARGS[@]}" 2>/dev/null | jq -r '.syncProgress // "0"' | sed 's/%//' || echo "0")
             if [ -n "${sync}" ] && [ "$(echo "${sync} > 90" | bc -l 2>/dev/null || echo 0)" -eq 1 ]; then
                 log "  [mithril] Sync progress: ${sync}% ✓"
                 break
@@ -1445,6 +1446,8 @@ get_network_flag() {
 }
 
 NETWORK_FLAG=$(get_network_flag)
+# cardano-cli needs --testnet-magic and the magic as separate arguments.
+read -r -a NETWORK_CLI_ARGS <<< "${NETWORK_FLAG}"
 
 # ----- Subcommand handling -----
 case "${1:-}" in
