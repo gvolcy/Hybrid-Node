@@ -309,6 +309,69 @@ check_genesis_hashes() {
 }
 
 
+# Teach persistent Guild monitoring scripts to read nested cardano-config
+# envelopes. The node itself keeps its modern tracing configuration.
+patch_guild_env_envelope() {
+    local env_file="${CNODE_HOME}/scripts/env"
+    local tmp prefix
+    [ -f "${env_file}" ] || return 0
+    grep -q 'HYBRIDNODE_GUILD_ENVELOPE_PATCH' "${env_file}" 2>/dev/null && return 0
+    grep -q '^read -ra CONFIG_CONTENTS <<<.*jq -r .*\[ .AlonzoGenesisFile' "${env_file}" 2>/dev/null || return 0
+
+    env_file=$(readlink -f "${env_file}") || return 0
+    if ! tmp=$(mktemp "${env_file}.XXXXXX" 2>/dev/null); then
+        warn "Could not patch Guild monitoring script ${env_file}"
+        return 0
+    fi
+    if ! prefix=$(mktemp "${env_file}.XXXXXX" 2>/dev/null); then
+        rm -f "${tmp}"
+        warn "Could not patch Guild monitoring script ${env_file}"
+        return 0
+    fi
+
+    cat > "${prefix}" <<'GUILD_JQ'
+if type == "object" and ((.Configuration | type) == "object") then
+  (.Configuration.Protocol // {}) as $guild_p
+  | (.Configuration.HermodTracing.TraceOptions // .Configuration.TraceOptions // .TraceOptions) as $guild_t
+  | . + {
+      AlonzoGenesisFile: ($guild_p.AlonzoGenesisFile // .AlonzoGenesisFile),
+      ByronGenesisFile: ($guild_p.ByronGenesisFile // .ByronGenesisFile),
+      ShelleyGenesisFile: ($guild_p.ShelleyGenesisFile // .ShelleyGenesisFile),
+      ConwayGenesisFile: ($guild_p.ConwayGenesisFile // .ConwayGenesisFile),
+      Protocol: "Cardano",
+      EnableP2P: (if .EnableP2P == null then true else .EnableP2P end),
+      TraceChainDb: (if .TraceChainDb == true then true elif ($guild_t | type) == "object" then (($guild_t.ChainDB.severity // $guild_t[""].severity // "Notice") != "Silence") else .TraceChainDb end)
+    }
+else . end |
+GUILD_JQ
+
+    if awk -v prefix_file="${prefix}" '
+        BEGIN { while ((getline line < prefix_file) > 0) repl = repl line "\n" }
+        /^read -ra CONFIG_CONTENTS <<<.*jq -r / && index($0, "[ .AlonzoGenesisFile") {
+            marker = "jq -r \047"
+            pos = index($0, marker)
+            if (pos > 0) {
+                print "# HYBRIDNODE_GUILD_ENVELOPE_PATCH: read nested cardano-config envelopes"
+                printf "%s%s%s\n", substr($0, 1, pos + length(marker) - 1), repl, substr($0, pos + length(marker))
+                next
+            }
+        }
+        { print }
+    ' "${env_file}" > "${tmp}" 2>/dev/null \
+       && grep -q 'HYBRIDNODE_GUILD_ENVELOPE_PATCH' "${tmp}" \
+       && bash -n "${tmp}" 2>/dev/null \
+       && chmod --reference="${env_file}" "${tmp}" \
+       && { chown --reference="${env_file}" "${tmp}" 2>/dev/null || true; } \
+       && mv -f "${tmp}" "${env_file}"; then
+        log "Patched Guild monitoring script to read nested node configuration"
+    else
+        rm -f "${tmp}"
+        warn "Guild monitoring compatibility patch skipped for ${env_file}"
+    fi
+    rm -f "${prefix}"
+    return 0
+}
+
 # ----- Guild / gLiveView aliases for cardano-config envelopes (node 11.2+) -----
 # Guild env still reads flat .ConwayGenesisFile / .TraceOptions. Envelopes nest
 # those under Configuration.*; without top-level aliases gLiveView fails with
@@ -679,6 +742,10 @@ customise_configs() {
     # and `$(( ... + _value ))` aborts, crashing "Show wallet" for any wallet
     # holding native tokens. Re-parse the response as JSON via jq instead.
     patch_cntools_koios_balance
+
+    # Always run Guild compatibility steps, including when CNTools is already patched.
+    apply_guild_envelope_shim
+    patch_guild_env_envelope
 }
 
 # Ensure manually-created wallets are visible to CNTools (base.addr, reward.addr).
@@ -772,9 +839,6 @@ PATCH_EOF
         log "WARN: CNTools getBalanceKoios patch skipped (splice/syntax check failed)"
     fi
     rm -f "${patch_file}"
-
-    apply_guild_envelope_shim
-
 }
 
 # ----- Configure pool information in Guild scripts -----
@@ -1054,7 +1118,7 @@ setup_preview_release_config() {
 
     local bundle="${PREVIEW_CONFIG_BUNDLE:-/usr/local/share/hybrid-node/preview}"
     local source_config="${bundle}/config.json"
-    local f backup
+    local f backup dest tmp
 
     if [ "${NETWORK}" != "preview" ]; then
         err "The dedicated Preview image only supports NETWORK=preview"
@@ -1083,8 +1147,21 @@ setup_preview_release_config() {
     if [ "$(realpath "${source_config}")" != "$(realpath "${CONFIG_DIR}/config.json" 2>/dev/null || true)" ]; then
         cp "${source_config}" "${CONFIG_DIR}/config.json"
     fi
+    # Bundled files are read-only. Install writable copies atomically so a
+    # subsequent restart can update them, and leave identical files untouched.
     for f in byron-genesis.json shelley-genesis.json alonzo-genesis.json conway-genesis.json dijkstra-genesis.json checkpoints.json; do
-        cp "${bundle}/${f}" "${CONFIG_DIR}/${f}"
+        dest="${CONFIG_DIR}/${f}"
+        if [ -f "${dest}" ] && cmp -s "${bundle}/${f}" "${dest}"; then
+            continue
+        fi
+        tmp=$(mktemp "${CONFIG_DIR}/.${f}.XXXXXX")
+        if cat "${bundle}/${f}" > "${tmp}" && chmod 644 "${tmp}" && mv -f "${tmp}" "${dest}"; then
+            :
+        else
+            rm -f "${tmp}"
+            err "Could not install Preview configuration file ${dest}"
+            exit 1
+        fi
     done
 
     # Launch with the generated config so BP peer restrictions and metrics
