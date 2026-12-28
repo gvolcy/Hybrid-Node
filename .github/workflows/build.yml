@@ -23,6 +23,7 @@ on:
         options:
           - all
           - cardano
+          - preview
           - apexfusion
           - dijkstra
           - leios
@@ -50,7 +51,8 @@ jobs:
       github.event_name != 'workflow_dispatch' ||
       (github.event.inputs.chain != 'leios' &&
        github.event.inputs.chain != 'tx-firehose' &&
-       github.event.inputs.chain != 'dijkstra')
+       github.event.inputs.chain != 'dijkstra' &&
+       github.event.inputs.chain != 'preview')
     permissions:
       contents: read
       packages: write
@@ -447,3 +449,94 @@ jobs:
           echo '```' >> $GITHUB_STEP_SUMMARY
           echo "${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
+
+  # Dedicated Preview image. The shared Cardano image remains on the stable
+  # release for mainnet and Preprod.
+  preview:
+    name: Build preview
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_dispatch' ||
+       github.event.inputs.chain == 'all' ||
+       github.event.inputs.chain == 'preview')
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Load Preview versions
+        id: preview
+        run: |
+          set -euo pipefail
+          set -a; . chains/preview/versions.env; set +a
+          {
+            echo "node_version=${NODE_VERSION}"
+            echo "cli_version=${CLI_VERSION}"
+            echo "image_tag=${IMAGE_TAG}"
+            echo "base_image=${REGISTRY}/${IMAGE_NAME}:${BASE_IMAGE_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download official Preview binaries and configuration
+        run: |
+          set -euo pipefail
+          set -a; . chains/preview/versions.env; set +a
+          mkdir -p bin extract preview-build/config
+          curl -fsSL --retry 3 -o node.tar.gz \
+            "https://github.com/IntersectMBO/cardano-node/releases/download/${NODE_VERSION}/cardano-node-${NODE_VERSION}-linux-amd64.tar.gz"
+          echo "${NODE_SHA256}  node.tar.gz" | sha256sum -c -
+          tar -xzf node.tar.gz -C extract --no-same-owner
+          cp extract/bin/cardano-node extract/bin/cardano-cli bin/
+          for f in config.json byron-genesis.json shelley-genesis.json alonzo-genesis.json conway-genesis.json dijkstra-genesis.json checkpoints.json; do
+            cp "extract/share/preview/${f}" preview-build/config/
+          done
+          chmod 755 bin/cardano-node bin/cardano-cli
+          GOT_REV="$(./bin/cardano-node version | awk '/git rev/{print $NF}')"
+          if [[ "$GOT_REV" != "$NODE_GIT_REV" ]]; then
+            echo "::error::git rev mismatch: expected ${NODE_GIT_REV}, got ${GOT_REV}"
+            exit 1
+          fi
+
+          curl -fsSL --retry 3 -o mithril.tar.gz \
+            "https://github.com/IntersectMBO/mithril/releases/download/${MITHRIL_VERSION}/mithril-${MITHRIL_VERSION}-linux-x64.tar.gz"
+          echo "${MITHRIL_SHA256}  mithril.tar.gz" | sha256sum -c -
+          mkdir -p mithril-extract
+          tar -xzf mithril.tar.gz -C mithril-extract --no-same-owner mithril-client mithril-signer mithril-relay
+          cp mithril-extract/mithril-client mithril-extract/mithril-signer mithril-extract/mithril-relay preview-build/
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=${{ steps.preview.outputs.image_tag }}
+            type=sha,prefix=preview-
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: platform/docker/Dockerfile.preview
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BASE_IMAGE=${{ steps.preview.outputs.base_image }}
+            NODE_VERSION=${{ steps.preview.outputs.node_version }}
+            CLI_VERSION=${{ steps.preview.outputs.cli_version }}

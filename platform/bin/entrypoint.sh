@@ -97,6 +97,10 @@ CNCLI_PIDS=()
 cleanup() {
     log "Received shutdown signal, cleaning up..."
 
+    if [ -n "${PREVIEW_DOWNLOAD_PID:-}" ]; then
+        kill -TERM "${PREVIEW_DOWNLOAD_PID}" 2>/dev/null || true
+    fi
+
     # Signal cardano-node FIRST so its (slowest) clean shutdown starts
     # immediately and runs concurrently with helper teardown. This also means a
     # misbehaving helper (e.g. a mithril-signer that ignores SIGTERM) can never
@@ -348,10 +352,10 @@ apply_guild_envelope_shim() {
             TraceOptionMetricsPrefix: $h.TraceOptionMetricsPrefix,
             TraceOptionResourceFrequency: $h.TraceOptionResourceFrequency
           }
-        | if ($t.DijkstraGenesisFile | type) == "string" then
-            . + {DijkstraGenesisFile: $t.DijkstraGenesisFile} else . end
-        | if ($t.DijkstraGenesisHash | type) == "string" then
-            . + {DijkstraGenesisHash: $t.DijkstraGenesisHash} else . end
+        | if (($p.DijkstraGenesisFile // $t.DijkstraGenesisFile) | type) == "string" then
+            . + {DijkstraGenesisFile: ($p.DijkstraGenesisFile // $t.DijkstraGenesisFile)} else . end
+        | if (($p.DijkstraGenesisHash // $t.DijkstraGenesisHash) | type) == "string" then
+            . + {DijkstraGenesisHash: ($p.DijkstraGenesisHash // $t.DijkstraGenesisHash)} else . end
         | if ($t.ExperimentalHardForksEnabled | type) == "boolean" then
             . + {ExperimentalHardForksEnabled: $t.ExperimentalHardForksEnabled} else . end
         | if ($n.ExperimentalProtocolsEnabled | type) == "boolean" then
@@ -921,7 +925,9 @@ setup_network_configs() {
     esac
 
     # Config file precedence: CLI override > hybrid-configs > network mismatch > existing > download
-    if [ -n "${CONFIG}" ] && [ -f "${CONFIG}" ]; then
+    if [ "${HYBRID_PREVIEW_IMAGE:-false}" = "true" ]; then
+        setup_preview_release_config
+    elif [ -n "${CONFIG}" ] && [ -f "${CONFIG}" ]; then
         log "Using custom config: ${CONFIG}"
         cp "${CONFIG}" "${CONFIG_DIR}/config.json"
     elif [ -f "${HYBRID_CONFIG_DIR}/${NETWORK}/config.json" ]; then
@@ -997,6 +1003,9 @@ setup_network_configs() {
     if [ "${NETWORK}" = "leios" ] || [ "${NETWORK}" = "dijkstra" ]; then
         genesis_files="${genesis_files} dijkstra-genesis.json"
     fi
+    if [ "${HYBRID_PREVIEW_IMAGE:-false}" = "true" ]; then
+        genesis_files=""
+    fi
     for genesis in ${genesis_files}; do
         log "Downloading ${genesis} for ${NETWORK}..."
         fetch_config_file "${BASE_URL}/${genesis}" "${CONFIG_DIR}/${genesis}" "${genesis}" false
@@ -1014,7 +1023,7 @@ setup_network_configs() {
     local ckpt_file
     ckpt_file=$(jq -r '.CheckpointsFile // .Configuration.Protocol.CheckpointsFile // empty' \
         "${CONFIG_DIR}/config.json" 2>/dev/null)
-    if [ -n "${ckpt_file}" ] && [ "${ckpt_file}" != "null" ]; then
+    if [ "${HYBRID_PREVIEW_IMAGE:-false}" != "true" ] && [ -n "${ckpt_file}" ] && [ "${ckpt_file}" != "null" ]; then
         log "Downloading ${ckpt_file} for ${NETWORK}..."
         fetch_config_file "${BASE_URL}/${ckpt_file}" "${CONFIG_DIR}/${ckpt_file}" "${ckpt_file}" false
     fi
@@ -1036,6 +1045,52 @@ setup_network_configs() {
         log "Adding custom peers to topology..."
         add_custom_peers
     fi
+}
+
+# Dedicated Preview image: use the configuration shipped with its node binary.
+# Persistent BP configs and pinned relay configs may still be from node 11.
+setup_preview_release_config() {
+    [ "${HYBRID_PREVIEW_IMAGE:-false}" = "true" ] || return 0
+
+    local bundle="${PREVIEW_CONFIG_BUNDLE:-/usr/local/share/hybrid-node/preview}"
+    local source_config="${bundle}/config.json"
+    local f backup
+
+    if [ "${NETWORK}" != "preview" ]; then
+        err "The dedicated Preview image only supports NETWORK=preview"
+        exit 1
+    fi
+    if [ ! -s "${source_config}" ]; then
+        err "Bundled Preview configuration not found: ${source_config}"
+        exit 1
+    fi
+
+    if [ -n "${CONFIG:-}" ] && [ -f "${CONFIG}" ] \
+       && jq -e --slurpfile official "${source_config}" \
+            '.Version == 5 and .Configuration.Protocol == $official[0].Configuration.Protocol' \
+            "${CONFIG}" >/dev/null 2>&1; then
+        source_config="${CONFIG}"
+    fi
+
+    if [ -f "${CONFIG_DIR}/config.json" ] \
+       && ! jq -e '.Version == 5' "${CONFIG_DIR}/config.json" >/dev/null 2>&1; then
+        backup="${CONFIG_DIR}/config.json.pre-node12"
+        if [ ! -e "${backup}" ]; then
+            cp "${CONFIG_DIR}/config.json" "${backup}"
+        fi
+    fi
+
+    if [ "$(realpath "${source_config}")" != "$(realpath "${CONFIG_DIR}/config.json" 2>/dev/null || true)" ]; then
+        cp "${source_config}" "${CONFIG_DIR}/config.json"
+    fi
+    for f in byron-genesis.json shelley-genesis.json alonzo-genesis.json conway-genesis.json dijkstra-genesis.json checkpoints.json; do
+        cp "${bundle}/${f}" "${CONFIG_DIR}/${f}"
+    done
+
+    # Launch with the generated config so BP peer restrictions and metrics
+    # settings are applied even when the deployment pins CONFIG elsewhere.
+    CONFIG="${CONFIG_DIR}/config.json"
+    log "Using Cardano 12 Preview configuration; existing topology preserved"
 }
 
 # ----- Add custom peers to topology -----
@@ -1095,8 +1150,130 @@ add_custom_peers() {
     fi
 }
 
+# Node 12 discards ledger snapshots from earlier versions. Restore a verified
+# Preview snapshot once, retaining the previous database for rollback.
+preview_mithril_restore() {
+    local root="${DB_DIR}"
+    local stage="${DB_DIR}/.preview12-download"
+    local previous="${DB_DIR}/.preview12-previous"
+    local done_marker="${DB_DIR}/.preview12-restored"
+    local swap_marker="${DB_DIR}/.preview12-swapping"
+    local available snapshot
+
+    if [ -f "${done_marker}" ]; then
+        return 0
+    fi
+
+    if [ ! -f "${swap_marker}" ]; then
+        available=$(df -Pk "${root}" | awk 'NR==2 {print $4}')
+        # Remove only an incomplete download from an earlier attempt.
+        rm -rf "${stage}"
+        if [ "${available:-0}" -lt $((25 * 1024 * 1024)) ]; then
+            warn "Less than 25 GiB available; keeping existing database and replaying it with node 12"
+            echo "replay" > "${done_marker}"
+            return 0
+        fi
+
+        mkdir -p "${stage}"
+        log "Downloading a verified Mithril snapshot for Cardano 12 Preview..."
+        (
+            cd "${stage}"
+            export AGGREGATOR_ENDPOINT="https://aggregator.pre-release-preview.api.mithril.network/aggregator"
+            export GENESIS_VERIFICATION_KEY="${PREVIEW_MITHRIL_GENESIS_VERIFICATION_KEY}"
+            export ANCILLARY_VERIFICATION_KEY="${PREVIEW_MITHRIL_ANCILLARY_VERIFICATION_KEY}"
+            exec mithril-client cardano-db download latest --download-dir "${stage}" --include-ancillary
+        ) &
+        PREVIEW_DOWNLOAD_PID=$!
+        local download_rc=0
+        wait "${PREVIEW_DOWNLOAD_PID}" || download_rc=$?
+        PREVIEW_DOWNLOAD_PID=""
+
+        snapshot=""
+        if [ -d "${stage}/db/immutable" ]; then
+            snapshot="${stage}/db"
+        elif [ -d "${stage}/immutable" ]; then
+            snapshot="${stage}"
+        fi
+
+        if [ "${download_rc}" -ne 0 ] || [ -z "${snapshot}" ] \
+           || [ ! -d "${snapshot}/ledger" ] || [ -z "$(ls -A "${snapshot}/ledger" 2>/dev/null)" ]; then
+            warn "Mithril snapshot restore failed; keeping existing database for replay"
+            rm -rf "${stage}"
+            echo "replay" > "${done_marker}"
+            return 0
+        fi
+
+        if [ -e "${previous}" ]; then
+            err "Previous Preview database backup already exists: ${previous}"
+            exit 1
+        fi
+        # Normalize the downloaded layout before recording the swap.
+        mkdir -p "${stage}/restored"
+        python3 - "${snapshot}" "${stage}/restored" <<'PY'
+import os, sys
+src, dst = sys.argv[1:]
+for name in os.listdir(src):
+    path = os.path.join(src, name)
+    if os.path.abspath(path) == os.path.abspath(dst):
+        continue
+    os.rename(path, os.path.join(dst, name))
+PY
+        mkdir -p "${previous}"
+        echo "saving-old" > "${swap_marker}"
+    fi
+
+    python3 - "${root}" <<'PY'
+import os, sys
+root = sys.argv[1]
+stage = os.path.join(root, ".preview12-download")
+restored = os.path.join(stage, "restored")
+previous = os.path.join(root, ".preview12-previous")
+swap = os.path.join(root, ".preview12-swapping")
+done = os.path.join(root, ".preview12-restored")
+reserved = {".preview12-download", ".preview12-previous",
+            ".preview12-swapping", ".preview12-restored", ".preview12-swapping.tmp"}
+
+def write_state(path, value):
+    tmp = os.path.join(root, ".preview12-swapping.tmp")
+    with open(tmp, "w") as f:
+        f.write(value + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+with open(swap) as f:
+    state = f.read().strip()
+
+if state == "saving-old":
+    for name in os.listdir(root):
+        if name not in reserved:
+            os.rename(os.path.join(root, name), os.path.join(previous, name))
+    write_state(swap, "installing-new")
+    state = "installing-new"
+
+if state != "installing-new":
+    raise SystemExit("Unknown Preview database restore state: " + state)
+
+for name in os.listdir(restored):
+    dst = os.path.join(root, name)
+    if os.path.lexists(dst):
+        raise SystemExit("Cannot restore Preview database; destination exists: " + dst)
+    os.rename(os.path.join(restored, name), dst)
+
+write_state(done, "mithril")
+os.unlink(swap)
+PY
+    rm -rf "${stage}"
+    log "Mithril Preview database restored; previous database retained in ${previous}"
+    return 0
+}
+
 # ----- Mithril bootstrap -----
 mithril_bootstrap() {
+    if [ "${HYBRID_PREVIEW_IMAGE:-false}" = "true" ] && [ "${PREVIEW_MITHRIL_RESTORE:-N}" = "Y" ]; then
+        preview_mithril_restore
+        return 0
+    fi
     if [ "${MITHRIL_DOWNLOAD}" != "Y" ] && [ "${MITHRIL_DOWNLOAD}" != "y" ]; then
         return
     fi
@@ -1516,6 +1693,11 @@ log "============================================"
 
 log "cardano-node $(cardano-node --version 2>/dev/null | head -1)"
 log "cardano-cli  $(cardano-cli --version 2>/dev/null | head -1)"
+
+if [ "${HYBRID_PREVIEW_IMAGE:-false}" = "true" ] && [ "${NETWORK}" != "preview" ]; then
+    err "The dedicated Preview image only supports NETWORK=preview"
+    exit 1
+fi
 
 # 1. Install runtime deps (e2fsprogs, sudo) if missing
 install_runtime_deps
